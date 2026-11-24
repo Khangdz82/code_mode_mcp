@@ -1,0 +1,779 @@
+// Native OS Process Pipes, Buffered Stdio, File Stat, and Socket Multiplexing (`src_ax/proc.ax`).
+
+use std::ffi
+use std::str
+use std::os
+use std::ds
+use std::fs
+use std::path
+use std::net
+use src_ax::jsonx
+
+struct PxApi {
+    k32: i64
+    ws2: i64
+    f_mb: i64
+    f_wc: i64
+    f_std: i64
+    f_pipe: i64
+    f_shinfo: i64
+    f_cpw: i64
+    f_cfw: i64
+    f_rf: i64
+    f_wf: i64
+    f_peek: i64
+    f_close: i64
+    f_wait: i64
+    f_term: i64
+    f_exitcode: i64
+    f_gfaex: i64
+    f_modfn: i64
+    f_geva: i64
+    f_seva: i64
+    f_select: i64
+    f_gsname: i64
+    f_ioctlsock: i64
+}
+
+fn px_init() -> PxApi {
+    k32 := ffi_open_one("kernel32.dll")
+    ws2 := ffi_open_one("ws2_32.dll")
+    return PxApi(
+        k32 = k32,
+        ws2 = ws2,
+        f_mb = ffi_sym(k32, "MultiByteToWideChar"),
+        f_wc = ffi_sym(k32, "WideCharToMultiByte"),
+        f_std = ffi_sym(k32, "GetStdHandle"),
+        f_pipe = ffi_sym(k32, "CreatePipe"),
+        f_shinfo = ffi_sym(k32, "SetHandleInformation"),
+        f_cpw = ffi_sym(k32, "CreateProcessW"),
+        f_cfw = ffi_sym(k32, "CreateFileW"),
+        f_rf = ffi_sym(k32, "ReadFile"),
+        f_wf = ffi_sym(k32, "WriteFile"),
+        f_peek = ffi_sym(k32, "PeekNamedPipe"),
+        f_close = ffi_sym(k32, "CloseHandle"),
+        f_wait = ffi_sym(k32, "WaitForSingleObject"),
+        f_term = ffi_sym(k32, "TerminateProcess"),
+        f_exitcode = ffi_sym(k32, "GetExitCodeProcess"),
+        f_gfaex = ffi_sym(k32, "GetFileAttributesExW"),
+        f_modfn = ffi_sym(k32, "GetModuleFileNameW"),
+        f_geva = ffi_sym(k32, "GetEnvironmentVariableA"),
+        f_seva = ffi_sym(k32, "SetEnvironmentVariableA"),
+        f_select = ffi_sym(ws2, "select"),
+        f_gsname = ffi_sym(ws2, "getsockname"),
+        f_ioctlsock = ffi_sym(ws2, "ioctlsocket")
+    )
+}
+
+fn px_to_wide_alloc(api: PxApi, s: str) -> i64 {
+    n := str_len(s)
+    wcap := n * 2 + 8
+    wbuf := ffi_alloc(wcap * 2)
+    if wbuf == 0 { return 0 }
+    if n == 0 { return wbuf }
+    cs := ffi_cstr(s)
+    if cs == 0 { ffi_free(wbuf); return 0 }
+    _ := ffi_call6(api.f_mb, 65001, 0, cs, n, wbuf, wcap - 1)
+    ffi_free(cs)
+    return wbuf
+}
+
+fn px_from_wide(api: PxApi, wptr: i64, max_bytes: i64 = 8192) -> str {
+    if wptr == 0 { return "" }
+    ubuf := ffi_alloc(max_bytes)
+    if ubuf == 0 { return "" }
+    av := ffi_alloc(64)
+    unsafe {
+        ptr_write_i64(av, 0, 65001)
+        ptr_write_i64(av, 1, 0)
+        ptr_write_i64(av, 2, wptr)
+        ptr_write_i64(av, 3, -1)
+        ptr_write_i64(av, 4, ubuf)
+        ptr_write_i64(av, 5, max_bytes - 1)
+        ptr_write_i64(av, 6, 0)
+        ptr_write_i64(av, 7, 0)
+        _ := c_call_v(api.f_wc, 8, av)
+    }
+    res := ffi_read_cstr(ubuf, max_bytes - 1)
+    ffi_free(av)
+    ffi_free(ubuf)
+    return res
+}
+
+fn px_self_exe(api: PxApi) -> str {
+    wbuf := ffi_alloc(8192)
+    if wbuf == 0 { return "" }
+    n := ffi_call3(api.f_modfn, 0, wbuf, 4095) & 0xFFFFFFFF
+    mut out := ""
+    if n > 0 {
+        out = px_from_wide(api, wbuf, 8192)
+    }
+    ffi_free(wbuf)
+    return out
+}
+
+fn px_dirname(p: str) -> str {
+    n := str_len(p)
+    mut i := n - 1
+    while i >= 0 {
+        b := str_byte(p, i)
+        if b == 92 or b == 47 {
+            if i == 2 and str_byte(p, 1) == 58 { return str_slice(p, 0, 3) }
+            return str_slice(p, 0, i)
+        }
+        i -= 1
+    }
+    return "."
+}
+
+fn px_norm_path(p: str) -> str {
+    n := str_len(p)
+    if n <= 0 { return "" }
+    mut db := db_new(n + 8)
+    mut i := 0
+    while i < n {
+        b := str_byte(p, i)
+        if b == 47 { db_push_byte(mut db, 92) }
+        else if b >= 65 and b <= 90 { db_push_byte(mut db, b + 32) }
+        else { db_push_byte(mut db, b) }
+        i += 1
+    }
+    return db_take_str(move db)
+}
+
+// Returns "<mtime_ns>:<size>" for existing file, or "" if missing.
+fn px_file_stat_sig(api: PxApi, path: str) -> str {
+    if str_len(path) == 0 or api.f_gfaex == 0 { return "" }
+    wp := px_to_wide_alloc(api, path)
+    if wp == 0 { return "" }
+    // WIN32_FILE_ATTRIBUTE_DATA = 36 bytes: [0]=attrs(4), [4]=ftCreate(8), [12]=ftAccess(8), [20]=ftWrite(8), [28]=sizeHigh(4), [32]=sizeLow(4)
+    info := ffi_alloc(48)
+    ok_st := (ffi_call3(api.f_gfaex, wp, 0, info) & 0xFFFFFFFF) != 0
+    ffi_free(wp)
+    if not ok_st {
+        ffi_free(info)
+        return ""
+    }
+    wt_lo := ffi_read_u32_le(info, 20)
+    wt_hi := ffi_read_u32_le(info, 24)
+    sz_hi := ffi_read_u32_le(info, 28)
+    sz_lo := ffi_read_u32_le(info, 32)
+    ffi_free(info)
+    mtime := (wt_hi << 32) | wt_lo
+    fsize := (sz_hi << 32) | sz_lo
+    return f"{mtime}:{fsize}"
+}
+
+fn px_env_get(api: PxApi, name: str) -> str {
+    if str_len(name) == 0 { return "" }
+    cname := ffi_cstr(name)
+    buf := ffi_alloc(8192)
+    n := ffi_call3(api.f_geva, cname, buf, 8191) & 0xFFFFFFFF
+    mut out := ""
+    if n > 0 and n < 8191 {
+        out = ffi_read_cstr(buf, n)
+    }
+    ffi_free(buf)
+    ffi_free(cname)
+    return out
+}
+
+fn px_env_set(api: PxApi, name: str, val: str, present: bool) {
+    cname := ffi_cstr(name)
+    if present {
+        cval := ffi_cstr(val)
+        _ := ffi_call2(api.f_seva, cname, cval)
+        ffi_free(cval)
+    } else {
+        _ := ffi_call2(api.f_seva, cname, 0)
+    }
+    ffi_free(cname)
+}
+
+// Buffered chunked stdin line reader (`-1` on EOF, `>= 0` line length in `out_line` without `\r\n`).
+fn px_stdin_read_line(api: PxApi, mut st_buf: DynBuf, mut out_line: DynBuf) -> i64 {
+    h_in := ffi_call1(api.f_std, -10) // STD_INPUT_HANDLE
+    nread_box := ffi_alloc(16)
+    chunk := ffi_alloc(65536)
+    av := ffi_alloc(64)
+
+    mut res_len := -1
+    while true {
+        // Scan st_buf for '\n' (10)
+        mut nl_pos := -1
+        mut i := 0
+        while i < st_buf.len {
+            unsafe {
+                if ptr_read_u8(st_buf.ptr, i) == 10 { nl_pos = i; break }
+            }
+            i += 1
+        }
+        if nl_pos >= 0 {
+            mut clean_len := nl_pos
+            if clean_len > 0 {
+                unsafe {
+                    if ptr_read_u8(st_buf.ptr, clean_len - 1) == 13 { clean_len -= 1 }
+                }
+            }
+            db_clear(mut out_line)
+            if clean_len > 0 {
+                db_push_raw(mut out_line, st_buf.ptr, clean_len)
+            }
+            db_consume_prefix(mut st_buf, nl_pos + 1)
+            res_len = clean_len
+            break
+        }
+        unsafe {
+            ptr_write_i64(nread_box, 0, 0)
+            ptr_write_i64(av, 0, h_in)
+            ptr_write_i64(av, 1, chunk)
+            ptr_write_i64(av, 2, 65536)
+            ptr_write_i64(av, 3, nread_box)
+            ptr_write_i64(av, 4, 0)
+            ok_r := (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) != 0
+            nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+            if not ok_r or nr <= 0 {
+                if st_buf.len > 0 {
+                    db_clear(mut out_line)
+                    db_push_raw(mut out_line, st_buf.ptr, st_buf.len)
+                    res_len = st_buf.len
+                    db_clear(mut st_buf)
+                } else {
+                    res_len = -1
+                }
+                break
+            }
+            db_push_raw(mut st_buf, chunk, nr)
+        }
+    }
+
+    ffi_free(av)
+    ffi_free(chunk)
+    ffi_free(nread_box)
+    return res_len
+}
+
+fn px_stdout_write_line(api: PxApi, line: str) {
+    h_out := ffi_call1(api.f_std, -11) // STD_OUTPUT_HANDLE
+    mut db := db_new(str_len(line) + 4)
+    db_push_str(mut db, line)
+    db_push_byte(mut db, 10)
+    nw_box := ffi_alloc(16)
+    av := ffi_alloc(64)
+    mut sent := 0
+    while sent < db.len {
+        unsafe {
+            ptr_write_i64(nw_box, 0, 0)
+            ptr_write_i64(av, 0, h_out)
+            ptr_write_i64(av, 1, db.ptr + sent)
+            ptr_write_i64(av, 2, db.len - sent)
+            ptr_write_i64(av, 3, nw_box)
+            ptr_write_i64(av, 4, 0)
+            ok_w := (c_call_v(api.f_wf, 5, av) & 0xFFFFFFFF) != 0
+            nw := ptr_read_i64(nw_box, 0) & 0xFFFFFFFF
+            if not ok_w or nw <= 0 { break }
+            sent += nw
+        }
+    }
+    ffi_free(av)
+    ffi_free(nw_box)
+    db_free(move db)
+}
+
+fn px_quote_win_arg(mut db: DynBuf, arg: str) {
+    n := str_len(arg)
+    mut needs_q := n == 0
+    mut i := 0
+    while i < n {
+        c := str_byte(arg, i)
+        if c == 32 or c == 9 or c == 34 { needs_q = true; break }
+        i += 1
+    }
+    if not needs_q {
+        db_push_str(mut db, arg)
+        return
+    }
+    db_push_byte(mut db, 34)
+    mut bs := 0
+    i = 0
+    while i < n {
+        c := str_byte(arg, i)
+        if c == 92 {
+            bs += 1
+        } else if c == 34 {
+            mut k := 0
+            while k < bs * 2 + 1 { db_push_byte(mut db, 92); k += 1 }
+            db_push_byte(mut db, 34)
+            bs = 0
+        } else {
+            mut k := 0
+            while k < bs { db_push_byte(mut db, 92); k += 1 }
+            bs = 0
+            db_push_byte(mut db, c)
+        }
+        i += 1
+    }
+    mut k := 0
+    while k < bs * 2 { db_push_byte(mut db, 92); k += 1 }
+    db_push_byte(mut db, 34)
+}
+
+fn px_build_cmdline(cmd: str, args: StrVec) -> str {
+    mut db := db_new(str_len(cmd) + 256)
+    px_quote_win_arg(mut db, cmd)
+    cnt := svec_len(args)
+    mut i := 0
+    while i < cnt {
+        db_push_byte(mut db, 32)
+        px_quote_win_arg(mut db, svec_get(args, i))
+        i += 1
+    }
+    return db_take_str(move db)
+}
+
+struct PxProc {
+    pid: i64
+    h_proc: i64
+    h_stdin_w: i64
+    h_stdout_r: i64
+    read_buf: DynBuf
+    alive: bool
+}
+
+fn px_proc_empty() -> PxProc {
+    return PxProc(pid = 0, h_proc = 0, h_stdin_w = 0, h_stdout_r = 0, read_buf = db_new(64), alive = false)
+}
+
+@shield
+fn px_spawn_pipes(api: PxApi, cmd_line: str, cwd: str, env_keys: StrVec, env_vals: StrVec) -> PxProc ! i64 {
+    sa := ffi_alloc(32)
+    ffi_write_u32_le(sa, 0, 24) // sizeof(SECURITY_ATTRIBUTES) = 24
+    ffi_write_i64(sa, 1, 0)
+    ffi_write_u32_le(sa, 16, 1) // bInheritHandle = TRUE
+
+    in_r_box := ffi_alloc(16); in_w_box := ffi_alloc(16)
+    out_r_box := ffi_alloc(16); out_w_box := ffi_alloc(16)
+    ok_p1 := (ffi_call4(api.f_pipe, in_r_box, in_w_box, sa, 0) & 0xFFFFFFFF) != 0
+    ok_p2 := (ffi_call4(api.f_pipe, out_r_box, out_w_box, sa, 0) & 0xFFFFFFFF) != 0
+    if not ok_p1 or not ok_p2 {
+        ffi_free(in_r_box); ffi_free(in_w_box); ffi_free(out_r_box); ffi_free(out_w_box); ffi_free(sa)
+        return err(-1)
+    }
+    in_r := ffi_read_i64(in_r_box, 0); in_w := ffi_read_i64(in_w_box, 0)
+    out_r := ffi_read_i64(out_r_box, 0); out_w := ffi_read_i64(out_w_box, 0)
+    ffi_free(in_r_box); ffi_free(in_w_box); ffi_free(out_r_box); ffi_free(out_w_box)
+
+    // Ensure parent pipe ends are NOT inherited
+    _ := ffi_call3(api.f_shinfo, in_w, 1, 0)
+    _ := ffi_call3(api.f_shinfo, out_r, 1, 0)
+
+    // Open NUL for child stderr
+    wnul := px_to_wide_alloc(api, "NUL")
+    av := ffi_alloc(128)
+    mut h_nul := 0
+    unsafe {
+        ptr_write_i64(av, 0, wnul)
+        ptr_write_i64(av, 1, 0x40000000) // GENERIC_WRITE
+        ptr_write_i64(av, 2, 7)          // FILE_SHARE_R|W|D
+        ptr_write_i64(av, 3, sa)         // inheritable
+        ptr_write_i64(av, 4, 3)          // OPEN_EXISTING
+        ptr_write_i64(av, 5, 0)
+        ptr_write_i64(av, 6, 0)
+        h_nul = c_call_v(api.f_cfw, 7, av)
+    }
+    ffi_free(wnul)
+    ffi_free(sa)
+
+    // Save & set temporary environment overrides
+    ecnt := svec_len(env_keys)
+    mut prev_vals := svec_new(ecnt + 2, 256)
+    mut prev_exists := ibuf_new(ecnt + 2)
+    mut ei := 0
+    while ei < ecnt {
+        k := svec_get(env_keys, ei)
+        cname := ffi_cstr(k)
+        ebuf := ffi_alloc(8192)
+        gn := ffi_call3(api.f_geva, cname, ebuf, 8191) & 0xFFFFFFFF
+        if gn > 0 {
+            svec_push(mut prev_vals, ffi_read_cstr(ebuf, gn))
+            ibuf_push(prev_exists, 1)
+        } else {
+            svec_push(mut prev_vals, "")
+            ibuf_push(prev_exists, 0)
+        }
+        ffi_free(ebuf)
+        ffi_free(cname)
+        px_env_set(api, k, svec_get(env_vals, ei), true)
+        ei += 1
+    }
+
+    si := ffi_alloc(128)
+    ffi_write_u32_le(si, 0, 104)       // sizeof(STARTUPINFOW)
+    ffi_write_u32_le(si, 60, 0x100)    // STARTF_USESTDHANDLES
+    ffi_write_i64(si, 10, in_r)        // offset 80: hStdInput
+    ffi_write_i64(si, 11, out_w)       // offset 88: hStdOutput
+    ffi_write_i64(si, 12, if h_nul != -1 and h_nul != 0 { h_nul } else { out_w }) // offset 96: hStdError
+
+    pi := ffi_alloc(32)
+    wcmd := px_to_wide_alloc(api, cmd_line)
+    wcwd := if str_len(cwd) > 0 { px_to_wide_alloc(api, cwd) } else { 0 }
+
+    mut ok_cp := false
+    unsafe {
+        ptr_write_i64(av, 0, 0)
+        ptr_write_i64(av, 1, wcmd)
+        ptr_write_i64(av, 2, 0)
+        ptr_write_i64(av, 3, 0)
+        ptr_write_i64(av, 4, 1)          // bInheritHandles = TRUE
+        ptr_write_i64(av, 5, 0x08000200) // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        ptr_write_i64(av, 6, 0)
+        ptr_write_i64(av, 7, wcwd)
+        ptr_write_i64(av, 8, si)
+        ptr_write_i64(av, 9, pi)
+        ok_cp = (c_call_v(api.f_cpw, 10, av) & 0xFFFFFFFF) != 0
+    }
+
+    // Restore parent env immediately
+    ei = 0
+    while ei < ecnt {
+        px_env_set(api, svec_get(env_keys, ei), svec_get(prev_vals, ei), ibuf_get(prev_exists, ei) == 1)
+        ei += 1
+    }
+    svec_free(move prev_vals)
+    buf_free(move prev_exists)
+
+    if wcwd != 0 { ffi_free(wcwd) }
+    ffi_free(wcmd)
+    ffi_free(si)
+    ffi_free(av)
+
+    // Close child ends in parent
+    _ := ffi_call1(api.f_close, in_r)
+    _ := ffi_call1(api.f_close, out_w)
+    if h_nul != -1 and h_nul != 0 { _ := ffi_call1(api.f_close, h_nul) }
+
+    if not ok_cp {
+        ffi_free(pi)
+        _ := ffi_call1(api.f_close, in_w)
+        _ := ffi_call1(api.f_close, out_r)
+        return err(-2)
+    }
+
+    h_proc := ffi_read_i64(pi, 0)
+    h_thread := ffi_read_i64(pi, 1)
+    pid := ffi_read_u32_le(pi, 16)
+    ffi_free(pi)
+    if h_thread != 0 { _ := ffi_call1(api.f_close, h_thread) }
+
+    return ok(PxProc(
+        pid = pid,
+        h_proc = h_proc,
+        h_stdin_w = in_w,
+        h_stdout_r = out_r,
+        read_buf = db_new(4096),
+        alive = true
+    ))
+}
+
+fn px_proc_is_alive(api: PxApi, mut p: PxProc) -> bool {
+    if not p.alive or p.h_proc == 0 { return false }
+    rc := ffi_call2(api.f_wait, p.h_proc, 0) & 0xFFFFFFFF
+    if rc == 258 { return true } // WAIT_TIMEOUT -> still running
+    p.alive = false
+    return false
+}
+
+fn px_proc_write_line(api: PxApi, p: PxProc, line: str) -> bool {
+    if not p.alive or p.h_stdin_w == 0 { return false }
+    mut db := db_new(str_len(line) + 4)
+    db_push_str(mut db, line)
+    db_push_byte(mut db, 10)
+    nw_box := ffi_alloc(16)
+    av := ffi_alloc(64)
+    mut sent := 0
+    mut ok_all := true
+    while sent < db.len {
+        unsafe {
+            ptr_write_i64(nw_box, 0, 0)
+            ptr_write_i64(av, 0, p.h_stdin_w)
+            ptr_write_i64(av, 1, db.ptr + sent)
+            ptr_write_i64(av, 2, db.len - sent)
+            ptr_write_i64(av, 3, nw_box)
+            ptr_write_i64(av, 4, 0)
+            ok_w := (c_call_v(api.f_wf, 5, av) & 0xFFFFFFFF) != 0
+            nw := ptr_read_i64(nw_box, 0) & 0xFFFFFFFF
+            if not ok_w or nw <= 0 { ok_all = false; break }
+            sent += nw
+        }
+    }
+    ffi_free(av)
+    ffi_free(nw_box)
+    db_free(move db)
+    return ok_all
+}
+
+// Non-blocking drain of stdout pipe into `p.read_buf`; returns `1` if read, `0` if empty, `-1` if broken/EOF.
+fn px_proc_pump_nb(api: PxApi, mut p: PxProc) -> i64 {
+    if p.h_stdout_r == 0 { return -1 }
+    avail_box := ffi_alloc(16)
+    av := ffi_alloc(64)
+    mut status := 0
+    unsafe {
+        ptr_write_i64(avail_box, 0, 0)
+        ptr_write_i64(av, 0, p.h_stdout_r)
+        ptr_write_i64(av, 1, 0)
+        ptr_write_i64(av, 2, 0)
+        ptr_write_i64(av, 3, 0)
+        ptr_write_i64(av, 4, avail_box)
+        ptr_write_i64(av, 5, 0)
+        ok_pk := (c_call_v(api.f_peek, 6, av) & 0xFFFFFFFF) != 0
+        if not ok_pk {
+            status = -1
+        } else {
+            avail := ptr_read_i64(avail_box, 0) & 0xFFFFFFFF
+            if avail > 0 {
+                to_read := if avail > 65536 { 65536 } else { avail }
+                chunk := ffi_alloc(to_read + 8)
+                nread_box := ffi_alloc(16)
+                ptr_write_i64(nread_box, 0, 0)
+                ptr_write_i64(av, 0, p.h_stdout_r)
+                ptr_write_i64(av, 1, chunk)
+                ptr_write_i64(av, 2, to_read)
+                ptr_write_i64(av, 3, nread_box)
+                ptr_write_i64(av, 4, 0)
+                ok_rf := (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) != 0
+                nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                if ok_rf and nr > 0 {
+                    db_push_raw(mut p.read_buf, chunk, nr)
+                    status = 1
+                } else {
+                    status = -1
+                }
+                ffi_free(nread_box)
+                ffi_free(chunk)
+            }
+        }
+    }
+    ffi_free(av)
+    ffi_free(avail_box)
+    if status == -1 { p.alive = false }
+    return status
+}
+
+fn px_proc_pop_line(mut p: PxProc, mut out_line: DynBuf) -> bool {
+    mut nl := -1
+    mut i := 0
+    while i < p.read_buf.len {
+        unsafe {
+            if ptr_read_u8(p.read_buf.ptr, i) == 10 { nl = i; break }
+        }
+        i += 1
+    }
+    if nl < 0 { return false }
+    mut clean := nl
+    if clean > 0 {
+        unsafe {
+            if ptr_read_u8(p.read_buf.ptr, clean - 1) == 13 { clean -= 1 }
+        }
+    }
+    db_clear(mut out_line)
+    if clean > 0 {
+        db_push_raw(mut out_line, p.read_buf.ptr, clean)
+    }
+    db_consume_prefix(mut p.read_buf, nl + 1)
+    return true
+}
+
+@shield
+fn px_proc_close(api: PxApi, mut p: PxProc) {
+    if p.h_proc != 0 {
+        if px_proc_is_alive(api, mut p) {
+            if p.pid > 0 {
+                _ := os_exec(f"taskkill /F /T /PID {p.pid} > NUL 2>&1")
+            }
+            _ := ffi_call2(api.f_term, p.h_proc, 1)
+            _ := ffi_call2(api.f_wait, p.h_proc, 1000)
+        }
+        _ := ffi_call1(api.f_close, p.h_proc)
+        p.h_proc = 0
+    }
+    if p.h_stdin_w != 0 { _ := ffi_call1(api.f_close, p.h_stdin_w); p.h_stdin_w = 0 }
+    if p.h_stdout_r != 0 { _ := ffi_call1(api.f_close, p.h_stdout_r); p.h_stdout_r = 0 }
+    p.alive = false
+    db_clear(mut p.read_buf)
+}
+
+fn px_getsock_port(api: PxApi, fd: i64) -> i64 {
+    sa := ffi_alloc(32)
+    slen := ffi_alloc(16)
+    ffi_write_u32_le(slen, 0, 16)
+    rc := ffi_sext32(ffi_call3(api.f_gsname, fd, sa, slen))
+    mut port := 0
+    if rc == 0 {
+        port = (ffi_read_u8(sa, 2) << 8) | ffi_read_u8(sa, 3)
+    }
+    ffi_free(slen)
+    ffi_free(sa)
+    return port
+}
+
+fn px_set_nonblocking(api: PxApi, fd: i64, nb: bool) {
+    if api.f_ioctlsock == 0 { return }
+    mode := ffi_alloc(16)
+    ffi_write_u32_le(mode, 0, if nb { 1 } else { 0 })
+    // FIONBIO = 0x8004667E
+    _ := ffi_call3(api.f_ioctlsock, fd, 0x8004667E, mode)
+    ffi_free(mode)
+}
+
+// Wait up to `timeout_ms` on `listen_fd` + `client_fds` (`IntBuf`); returns number of ready fds written into `ready_fds`.
+fn px_select_read(api: PxApi, listen_fd: i64, client_fds: IntBuf, timeout_ms: i64, ready_fds: IntBuf) -> i64 {
+    ibuf_truncate(ready_fds, 0)
+    cnt_c := ibuf_len(client_fds)
+    total := (if listen_fd >= 0 { 1 } else { 0 }) + cnt_c
+    if total <= 0 {
+        if timeout_ms > 0 { sleep_ms(timeout_ms) }
+        return 0
+    }
+    // Limit 64 sockets per fd_set (WinSock FD_SETSIZE default = 64)
+    n_fds := if total > 64 { 64 } else { total }
+    rfds := ffi_alloc(8 + 64 * 8)
+    ffi_write_u32_le(rfds, 0, n_fds)
+    mut idx := 0
+    if listen_fd >= 0 {
+        ffi_write_i64(rfds, 1 + idx, listen_fd)
+        idx += 1
+    }
+    mut ci := 0
+    while ci < cnt_c and idx < 64 {
+        ffi_write_i64(rfds, 1 + idx, ibuf_get(client_fds, ci))
+        idx += 1
+        ci += 1
+    }
+    tv := ffi_alloc(16)
+    ffi_write_u32_le(tv, 0, timeout_ms / 1000)
+    ffi_write_u32_le(tv, 4, (timeout_ms % 1000) * 1000)
+
+    rc := ffi_sext32(ffi_call5(api.f_select, 0, rfds, 0, 0, tv))
+    ffi_free(tv)
+    if rc > 0 {
+        r_cnt := ffi_read_u32_le(rfds, 0)
+        mut ri := 0
+        while ri < r_cnt and ri < 64 {
+            ibuf_push(ready_fds, ffi_read_i64(rfds, 1 + ri))
+            ri += 1
+        }
+    }
+    ffi_free(rfds)
+    return ibuf_len(ready_fds)
+}
+
+fn px_abs_path(api: PxApi, p: str) -> str {
+    if str_len(p) == 0 { return "" }
+    f_gfp := ffi_sym(api.k32, "GetFullPathNameW")
+    if f_gfp == 0 { return p }
+    wp := px_to_wide_alloc(api, p)
+    if wp == 0 { return p }
+    out_w := ffi_alloc(8192)
+    n := ffi_call4(f_gfp, wp, 4095, out_w, 0) & 0xFFFFFFFF
+    ffi_free(wp)
+    mut out := p
+    if n > 0 and n < 4095 {
+        out = px_from_wide(api, out_w, 8192)
+    }
+    ffi_free(out_w)
+    return out
+}
+
+fn _px_push_2d(mut db: DynBuf, v: i64) {
+    db_push_byte(mut db, 48 + ((v / 10) % 10))
+    db_push_byte(mut db, 48 + (v % 10))
+}
+
+fn px_local_timestamp(api: PxApi) -> str {
+    f_lt := ffi_sym(api.k32, "GetLocalTime")
+    if f_lt == 0 { return "20260101-000000" }
+    st := ffi_alloc(32)
+    _ := ffi_call1(f_lt, st)
+    yr := ffi_read_u16_le(st, 0)
+    mo := ffi_read_u16_le(st, 2)
+    dy := ffi_read_u16_le(st, 6)
+    hr := ffi_read_u16_le(st, 8)
+    mn := ffi_read_u16_le(st, 10)
+    sc := ffi_read_u16_le(st, 12)
+    ffi_free(st)
+    mut db := db_new(32)
+    db_push_i64(mut db, yr)
+    _px_push_2d(mut db, mo)
+    _px_push_2d(mut db, dy)
+    db_push_byte(mut db, 45)
+    _px_push_2d(mut db, hr)
+    _px_push_2d(mut db, mn)
+    _px_push_2d(mut db, sc)
+    return db_take_str(move db)
+}
+
+fn px_copy_dir_recursive(src_dir: str, dst_dir: str) {
+    _ := fs_mkdir_all(dst_dir)
+    mut entries := fs_list_dir(src_dir)
+    cnt := svec_len(entries)
+    mut i := 0
+    while i < cnt {
+        name := "" + svec_get(entries, i)
+        s_sub := path_join(src_dir, name)
+        d_sub := path_join(dst_dir, name)
+        if fs_is_dir(s_sub) {
+            px_copy_dir_recursive(s_sub, d_sub)
+        } else {
+            _ := fs_copy(s_sub, d_sub)
+        }
+        i += 1
+    }
+    svec_free(move entries)
+}
+
+@test
+fn test_proc_pipes_and_select() {
+    api := px_init()
+    mut ek := svec_new(2, 64)
+    mut ev := svec_new(2, 64)
+    svec_push(mut ek, "AX_TEST_ENV")
+    svec_push(mut ev, "hello_axon")
+    mut p := px_spawn_pipes(api, "cmd.exe /d /s /c \"set /p v= & echo %AX_TEST_ENV%\"", "", ek, ev) or px_proc_empty()
+    assert(p.alive)
+    svec_free(move ek)
+    svec_free(move ev)
+    assert(px_proc_write_line(api, p, "go"))
+    mut line := db_new(128)
+    mut got := false
+    mut tries := 0
+    while tries < 200 {
+        _ := px_proc_pump_nb(api, mut p)
+        if px_proc_pop_line(mut p, mut line) {
+            got = true
+            break
+        }
+        sleep_ms(10)
+        tries += 1
+    }
+    assert(got)
+    assert(str_find(db_to_str(line), "hello_axon", 0) >= 0)
+    db_free(move line)
+    px_proc_close(api, mut p)
+
+    dummy_api := NetApi(lib = 0, is_win = true, fn_socket = 0, fn_bind = 0, fn_listen = 0, fn_accept = 0, fn_connect = 0, fn_send = 0, fn_recv = 0, fn_sendto = 0, fn_recvfrom = 0, fn_setsockopt = 0, fn_close = 0, fn_gethostbyname = 0)
+    ln := tcp_listen("127.0.0.1", 0) or TcpListener(fd = -1, port = 0, api = dummy_api)
+    assert(ln.fd >= 0)
+    port := px_getsock_port(api, ln.fd)
+    assert(port > 0)
+    c := tcp_connect("127.0.0.1", port) or TcpStream(fd = -1, api = ln.api)
+    assert(c.fd >= 0)
+    cfds := ibuf_new(4)
+    rfds := ibuf_new(4)
+    n_ready := px_select_read(api, ln.fd, cfds, 100, rfds)
+    assert(n_ready == 1 and ibuf_get(rfds, 0) == ln.fd)
+    buf_free(move cfds)
+    buf_free(move rfds)
+    tcp_close(c)
+    tcp_listener_close(ln)
+}

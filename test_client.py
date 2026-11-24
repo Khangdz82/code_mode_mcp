@@ -1,0 +1,442 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Comprehensive smoke & integration test for Code Mode Antigravity over MCP stdio JSON-RPC."""
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+SERVER = os.path.join(BASE, "code-mode.exe")
+
+
+class _TestHttpHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/ping"):
+            body = json.dumps({"ok": True, "query": self.path}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"not found")
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8")
+        data = json.loads(raw) if raw else {}
+        resp = json.dumps({"echo": data}).encode("utf-8")
+        self.send_response(201)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(resp)
+
+    def log_message(self, format, *args):
+        pass
+
+
+class _McpSession:
+    def __init__(self, env=None):
+        full_env = os.environ.copy()
+        if env:
+            full_env.update(env)
+        self.proc = subprocess.Popen(
+            [SERVER],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=full_env,
+        )
+        self._seq = 0
+
+    def rpc(self, method, params=None):
+        self._seq += 1
+        msg = {"jsonrpc": "2.0", "id": self._seq, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("Server did not respond: %s" % self.proc.stderr.read())
+        return json.loads(line)
+
+    def py_exec(self, code, cwd=None, timeout=60):
+        args = {"code": code, "timeout": timeout}
+        if cwd is not None:
+            args["cwd"] = cwd
+        return self.rpc("tools/call", {"name": "py_exec", "arguments": args})
+
+    def py_reset(self):
+        return self.rpc("tools/call", {"name": "py_reset", "arguments": {}})
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait(timeout=10)
+        assert self.proc.returncode == 0, self.proc.returncode
+
+
+def test_core_repl():
+    sess = _McpSession({"CODE_MODE_NO_UPSTREAMS": "1"})
+    try:
+        init = sess.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test"}})
+        print("initialize:", init["result"]["serverInfo"], "| protocol:", init["result"]["protocolVersion"])
+
+        tools = [t["name"] for t in sess.rpc("tools/list")["result"]["tools"]]
+        print("tools:", tools)
+        assert tools == ["py_exec", "py_reset"], tools
+
+        # Give background prewarm a tiny moment, then benchmark first & warm calls
+        time.sleep(0.25)
+        t0 = time.perf_counter()
+        r1 = sess.py_exec("import os\nx = 41\nprint(os.getcwd())", cwd=BASE)
+        first_ms = (time.perf_counter() - t0) * 1000
+        t1_text = r1["result"]["content"][0]["text"]
+        print(f"py_exec #1 ({first_ms:.1f}ms):", t1_text.replace("\n", " | "))
+        assert os.path.normcase(BASE) in os.path.normcase(t1_text)
+
+        t0 = time.perf_counter()
+        r2 = sess.py_exec("print(x + 1, os.getcwd())")
+        warm_ms = (time.perf_counter() - t0) * 1000
+        t2_text = r2["result"]["content"][0]["text"]
+        print(f"py_exec #2 ({warm_ms:.1f}ms):", t2_text.replace("\n", " | "))
+        assert "42" in t2_text and os.path.normcase(BASE) in os.path.normcase(t2_text)
+
+        r3 = sess.py_exec("1", cwd=os.path.join(BASE, "_does_not_exist_"))
+        assert r3["result"]["isError"] is True
+
+        r4 = sess.py_exec("print('before error')\nraise ValueError('test error')")
+        assert r4["result"]["isError"] is True
+        assert "before error" in r4["result"]["content"][0]["text"]
+
+        r_feat = sess.py_exec(
+            "import inspect, subprocess, sys\n"
+            "assert sys.stdout.encoding == 'utf-8'\n"
+            "sys.stdout.buffer.write(b'buf_ok\\n')\n"
+            "def _f(x): return x + 1\n"
+            "assert 'return x + 1' in inspect.getsource(_f)\n"
+            "p = subprocess.run([sys.executable, '-c', 'print(\"Việt Nam\")'], capture_output=True, text=True, encoding='utf-8')\n"
+            "assert p.returncode == 0 and 'Việt Nam' in p.stdout, p.stderr\n"
+            "print(chr(10).join(f'L{i:04d}_' + 'x'*50 for i in range(1100)))"
+        )
+        t_feat = r_feat["result"]["content"][0]["text"]
+        assert r_feat["result"]["isError"] is False, t_feat[:300]
+        assert "buf_ok" in t_feat
+        assert len(t_feat) <= 50100 and "[truncated " in t_feat and "L1099_" in t_feat.splitlines()[-2]
+
+        r_val = sess.py_exec("x + 1")
+        assert r_val["result"]["isError"] is False and "[value] 42" in r_val["result"]["content"][0]["text"], r_val
+
+        r_to = sess.py_exec("import time; time.sleep(3)", timeout=1)
+        assert r_to["result"]["isError"] is True and "Timed out" in r_to["result"]["content"][0]["text"]
+
+        sess.py_reset()
+        r6 = sess.py_exec("import os; print('x' in globals(), os.getcwd())")
+        t6 = r6["result"]["content"][0]["text"]
+        assert "False" in t6 and os.path.normcase(BASE) in os.path.normcase(t6), t6
+    finally:
+        sess.close()
+
+
+def test_builtin_toolkit():
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TestHttpHandler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = _McpSession({"CODE_MODE_NO_UPSTREAMS": "1"})
+            try:
+                code = f"""
+import json, time
+# 1. write / read / read_many / edit / multi_edit / local import in cwd
+write("local_mod.py", "MAGIC = 777\\n")
+import local_mod
+assert local_mod.MAGIC == 777
+write("src/app.py", "alpha = 1\\nbeta = 2\\ngamma = 3\\n")
+write("src/sub/helper.py", "def greet():\\n    return 'hi'\\n")
+write("src/tieng_viet.txt", "dòng 1\\ndòng 2\\twith_tab\\nbeta = 20\\n")
+# File >256KB to exercise Axon SWAR large-file buffer reallocation + read_slice
+big_lines = "".join(f"L{{i:05d}} padding line text here\\n" for i in range(10000))
+write("src/big_log.txt", big_lines)
+assert read("src/big_log.txt", start_line=9999, end_line=10000, numbered=True) == "9999: L09998 padding line text here\\n10000: L09999 padding line text here\\n"
+write(".git/ignored.py", "secret_token = 'should_skip'\\n")
+write("node_modules/pkg.py", "secret_token = 'should_skip'\\n")
+
+assert read("src/app.py", start_line=2, end_line=3, numbered=True) == "2: beta = 2\\n3: gamma = 3\\n"
+many = read_many(["src/app.py", "src/sub/helper.py", "a", "b"], on_error="none")
+assert many["src/app.py"].startswith("alpha") and many["a"] is None
+
+ed = edit("src/app.py", "beta = 2", "beta = 20", show_diff=True)
+assert ed["replacements"] == 1 and "-beta = 2" in ed["diff"]
+
+# Atomic multi_edit must fail cleanly without partial write if any edit misses
+try:
+    multi_edit("src/app.py", [("alpha = 1", "alpha = 10"), ("missing", "x")])
+    raise AssertionError("Expected ValueError")
+except ValueError:
+    pass
+assert "alpha = 1" in read("src/app.py")
+
+me = multi_edit("src/app.py", [("alpha = 1", "alpha = 10"), ("gamma = 3", "gamma = 30")])
+assert me["replacements"] == 2
+assert read("src/app.py") == "alpha = 10\\nbeta = 20\\ngamma = 30\\n"
+
+# 2. glob / grep / ls / tree with ignore pruning & Axon SWAR fast path
+py_files = glob("**/*.py")
+assert py_files == ["local_mod.py", "src/app.py", "src/sub/helper.py"], py_files
+assert glob("*.py") == ["local_mod.py"], glob("*.py")
+
+hits_lit = grep("beta = 20")
+assert hits_lit.files() == ["src/app.py", "src/tieng_viet.txt"], hits_lit
+hits_big = grep("L09998", glob_filter="**/*.txt")
+assert len(hits_big) == 1 and hits_big[0]["line"] == 9999, hits_big
+hits_icase = grep("WITH_TAB", ignore_case=True)
+assert len(hits_icase) == 1 and "dòng 2\\twith_tab" in hits_icase[0]["text"], hits_icase
+hits = grep("beta = 20|greet")
+assert sorted(hits.files()) == ["src/app.py", "src/sub/helper.py", "src/tieng_viet.txt"], hits
+assert len(grep("secret_token")) == 0
+
+assert any(e["name"] == "src" and e["type"] == "dir" for e in ls("."))
+assert "helper.py" in tree(".")
+
+# 3. sh / sh_many / parallel / pmap
+r = sh([r"{sys.executable}", "-c", "import json; print(json.dumps({{'v': 99}}))"]).check()
+assert r.json() == {{"v": 99}}
+
+t_par0 = time.perf_counter()
+res_many = sh_many([
+    [r"{sys.executable}", "-c", "import time; time.sleep(0.15); print('one')"],
+    [r"{sys.executable}", "-c", "import time; time.sleep(0.15); print('two')"],
+    [r"{sys.executable}", "-c", "import time; time.sleep(0.15); print('three')"],
+])
+par_elapsed = time.perf_counter() - t_par0
+assert [x.text for x in res_many] == ["one", "two", "three"]
+assert parallel(lambda: 1 + 1, lambda: 2 + 2) == [2, 4]
+assert pmap(lambda n: n * n, [2, 3, 4]) == [4, 9, 16]
+
+# 4. bg jobs
+jid = bg.run([r"{sys.executable}", "-c", "print('bg_done')"], name="bgtest")
+st = bg.wait(jid, timeout=10)
+assert st["done"] and st["returncode"] == 0 and "bg_done" in st["output_tail"], st
+
+# 5. fetch
+g = fetch("http://127.0.0.1:{port}/ping", params={{"x": "1"}})
+assert g.ok and g.status == 200 and g.json()["ok"] is True
+p = fetch("http://127.0.0.1:{port}/echo", method="POST", json_body={{"hello": "code-mode"}})
+assert p.status == 201 and p.json() == {{"echo": {{"hello": "code-mode"}}}}
+nf = fetch("http://127.0.0.1:{port}/missing")
+assert not nf.ok and nf.status == 404 and nf.text == "not found"
+
+# 6. tools_help
+help_all = tools_help()
+assert "read(" in help_all and "grep(" in help_all and "mcp" in help_all
+print(f"TOOLKIT_OK sh_many_s={{par_elapsed:.3f}}")
+"""
+                res = sess.py_exec(code, cwd=tmp)
+                out = res["result"]["content"][0]["text"]
+                print("toolkit:", out)
+                assert res["result"]["isError"] is False, out
+                assert "TOOLKIT_OK" in out
+            finally:
+                sess.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+MOCK_MCP_SERVER = r"""#!/usr/bin/env python
+import json, os, sys
+
+TOOLS = [
+    {
+        "name": "add_numbers",
+        "description": "Add two integers and return sum with server PID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "a": {"type": "integer", "description": "First number"},
+                "b": {"type": "integer", "description": "Second number", "default": 0},
+            },
+            "required": ["a"],
+        },
+    },
+    {
+        "name": "echo-json",
+        "description": "Echo payload back as JSON text.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"msg": {"type": "string"}},
+            "required": ["msg"],
+        },
+    },
+    {
+        "name": "fail_tool",
+        "description": "Always returns an MCP error.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    m = req.get("method")
+    rid = req.get("id")
+    p = req.get("params") or {}
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": p.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}}, "serverInfo": {"name": "mock-srv", "version": "1.0"}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+    elif m == "tools/call":
+        name = p.get("name")
+        args = p.get("arguments") or {}
+        if name == "add_numbers":
+            out = {"sum": int(args["a"]) + int(args.get("b", 0)), "pid": os.getpid()}
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(out)}]}}
+        elif name == "echo-json":
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps({"msg": args.get("msg")})}]}}
+        elif name == "fail_tool":
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": "boom from upstream"}]}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Unknown tool"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"""
+
+
+def test_cloudflare_mcp_hub():
+    with tempfile.TemporaryDirectory() as tmp:
+        mock_path = os.path.join(tmp, "mock_mcp.py")
+        cfg_path = os.path.join(tmp, "upstreams.json")
+        with open(mock_path, "w", encoding="utf-8") as fh:
+            fh.write(MOCK_MCP_SERVER)
+        cfg = {
+            "mcpServers": {
+                "code-mode": {"command": SERVER, "args": []},
+                "disabled-srv": {"command": sys.executable, "args": ["-u", mock_path], "disabled": True},
+                "mock-srv": {"command": sys.executable, "args": ["-u", mock_path]},
+            }
+        }
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh)
+
+        cache_path = os.path.join(tmp, "mcp_cache.json")
+        sess = _McpSession({"CODE_MODE_MCP_CONFIG": cfg_path, "CODE_MODE_MCP_CACHE_PATH": cache_path})
+        try:
+            init = sess.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test"}})
+            instr = init["result"]["instructions"]
+            assert "mock-srv" in instr and "disabled-srv" not in instr, instr
+
+            r1 = sess.py_exec(
+                "import time\n"
+                "srvs = mcp.servers()\n"
+                "assert [s['name'] for s in srvs] == ['mock-srv'], srvs\n"
+                "assert srvs[0]['connected'] is False\n"
+                "found = mcp.search('add')\n"
+                "assert len(found) == 1 and found[0]['tool'] == 'add_numbers', found\n"
+                "desc = mcp.describe('mock-srv', 'add_numbers')\n"
+                "assert 'a: int' in desc and 'b: int = 0' in desc, desc\n"
+                "r_attr = mcp.mock_srv.add_numbers(a=10, b=32)\n"
+                "assert r_attr['sum'] == 42, r_attr\n"
+                "r_echo = mcp.call('mock-srv/echo-json', msg='xin chào')\n"
+                "assert r_echo == {'msg': 'xin chào'}, r_echo\n"
+                "par = mcp.parallel([\n"
+                "    ('mock-srv/add_numbers', {'a': 1, 'b': 2}),\n"
+                "    ('mock-srv', 'add_numbers', {'a': 3, 'b': 4}),\n"
+                "])\n"
+                "assert [p['sum'] for p in par] == [3, 7], par\n"
+                "t_ka0 = time.perf_counter()\n"
+                "for i in range(50):\n"
+                "    assert mcp.mock_srv.add_numbers(a=i, b=1)['sum'] == i + 1\n"
+                "ka_ms = (time.perf_counter() - t_ka0) * 1000\n"
+                "try:\n"
+                "    mcp.mock_srv.fail_tool()\n"
+                "    raise AssertionError('Expected error')\n"
+                "except RuntimeError as exc:\n"
+                "    assert 'boom from upstream' in str(exc)\n"
+                "print(f'PID_BEFORE {r_attr[\"pid\"]} KA_50_MS={ka_ms:.1f}')\n"
+            )
+            out1 = r1["result"]["content"][0]["text"]
+            print("mcp_hub #1:", out1.replace("\n", " | "))
+            assert r1["result"]["isError"] is False, out1
+            pid_before = out1.split("PID_BEFORE ")[1].split()[0]
+
+            # Upstream MCP server must stay warm across py_reset
+            sess.py_reset()
+            r2 = sess.py_exec("print('PID_AFTER', mcp.mock_srv.add_numbers(a=1)['pid'])")
+            out2 = r2["result"]["content"][0]["text"]
+            print("mcp_hub #2:", out2)
+            assert r2["result"]["isError"] is False, out2
+            pid_after = out2.split("PID_AFTER ")[1].strip().splitlines()[0]
+            assert pid_before == pid_after, (pid_before, pid_after)
+        finally:
+            sess.close()
+
+        # Session 2: verify disk schema cache lets search/describe run with 0 upstream process spawns
+        sess2 = _McpSession({"CODE_MODE_MCP_CONFIG": cfg_path, "CODE_MODE_MCP_CACHE_PATH": cache_path})
+        try:
+            sess2.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test2"}})
+            rc = sess2.py_exec(
+                "srvs = mcp.servers()\n"
+                "assert srvs[0]['cached'] is True and srvs[0]['connected'] is False and srvs[0]['tool_count'] == 3, srvs\n"
+                "found = mcp.search('add')\n"
+                "assert len(found) == 1 and found[0]['tool'] == 'add_numbers'\n"
+                "assert mcp.servers()[0]['connected'] is False\n"
+                "print('CACHE_ZERO_SPAWN_OK')\n"
+            )
+            out_c = rc["result"]["content"][0]["text"]
+            print("mcp_cache:", out_c.replace("\n", " | "))
+            assert rc["result"]["isError"] is False and "CACHE_ZERO_SPAWN_OK" in out_c
+        finally:
+            sess2.close()
+
+
+def test_axon_cli_installer():
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_dir = os.path.join(tmp, ".gemini", "config")
+        os.makedirs(cfg_dir)
+        cfg_path = os.path.join(cfg_dir, "mcp_config.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump({"mcpServers": {"alpha-srv": {"command": "echo", "args": ["hi"]}}}, fh)
+        env = os.environ.copy()
+        env["USERPROFILE"] = tmp
+        env["HOME"] = tmp
+        env["APPDATA"] = os.path.join(tmp, "AppData", "Roaming")
+        subprocess.run([SERVER, "--write", "--wrap-mcp"], env=env, capture_output=True, text=True, check=True)
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            after_wrap = json.load(fh)
+        assert list(after_wrap["mcpServers"].keys()) == ["code-mode"], after_wrap
+        with open(os.path.join(cfg_dir, "code-mode-upstreams.json"), "r", encoding="utf-8") as fh:
+            ups = json.load(fh)
+        assert "alpha-srv" in ups["mcpServers"], ups
+        assert os.path.isfile(os.path.join(cfg_dir, "plugins", "code-mode", "rules", "AGENTS.md"))
+        subprocess.run([SERVER, "--unwrap-mcp"], env=env, capture_output=True, text=True, check=True)
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            after_unwrap = json.load(fh)
+        assert "alpha-srv" in after_unwrap["mcpServers"] and "code-mode" in after_unwrap["mcpServers"], after_unwrap
+        print("cli_installer: OK")
+
+
+def main():
+    test_core_repl()
+    test_builtin_toolkit()
+    test_cloudflare_mcp_hub()
+    test_axon_cli_installer()
+    print("ALL CHECKS PASSED")
+
+
+if __name__ == "__main__":
+    main()

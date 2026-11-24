@@ -1,0 +1,11 @@
+[package]
+name = "code-mode-antigravity"
+version = "3.0.0"
+edition = "2026"
+
+[compiler]
+entry = "src_ax/main.ax"
+target = "native"
+opt-level = "release"
+perceus-ownership = true
+polymorphic-shield-v2 = true

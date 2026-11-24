@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.bak
+*.bak-*
+.axon_run_*.exe
+.DS_Store
+Thumbs.db

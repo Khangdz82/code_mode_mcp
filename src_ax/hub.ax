@@ -1,0 +1,1579 @@
+// Native Pure-Axon Cloudflare Code Mode Upstream MCP Hub, Schema Cache & Keep-Alive Bridge (`src_ax/hub.ax`).
+
+use std::ffi
+use std::os
+use std::str
+use std::ds
+use std::fs
+use std::path
+use std::net
+use std::tls
+use std::url
+use std::crypto
+use std::os_auth
+use src_ax::jsonx
+use src_ax::proc
+
+struct HbHub {
+    api: PxApi
+    self_exe_norm: str
+    self_py_norm: str
+    srv_names: StrVec
+    srv_attrs: StrVec
+    srv_cfgs: StrVec
+    srv_fps: StrVec
+    srv_transports: StrVec
+    srv_tools_json: StrVec
+    srv_session_ids: StrVec
+    srv_connected: IntBuf
+    srv_cached: IntBuf
+    proc_pid: IntBuf
+    proc_h: IntBuf
+    proc_in_w: IntBuf
+    proc_out_r: IntBuf
+    proc_rb_ptr: IntBuf
+    proc_rb_len: IntBuf
+    proc_rb_cap: IntBuf
+    rpc_seq: i64
+}
+
+fn hb_norm_name(s: str) -> str {
+    n := str_len(s)
+    mut db := db_new(n + 4)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 45 or b == 46 or b == 32 { db_push_byte(mut db, 95) }
+        else { db_push_byte(mut db, b) }
+        i += 1
+    }
+    return db_take_str(move db)
+}
+
+fn _hb_lower_ascii(s: str) -> str {
+    n := str_len(s)
+    mut db := db_new(n + 4)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        db_push_byte(mut db, if b >= 65 and b <= 90 { b + 32 } else { b })
+        i += 1
+    }
+    return db_take_str(move db)
+}
+
+fn _hb_home(api: PxApi) -> str {
+    h1 := px_env_get(api, "USERPROFILE")
+    if str_len(h1) > 0 { return h1 }
+    return px_env_get(api, "HOME")
+}
+
+fn hb_default_upstreams_path(api: PxApi) -> str {
+    return path_join(path_join(path_join(_hb_home(api), ".gemini"), "config"), "code-mode-upstreams.json")
+}
+
+fn hb_cache_path(api: PxApi) -> str {
+    ov := px_env_get(api, "CODE_MODE_MCP_CACHE_PATH")
+    if str_len(ov) > 0 { return ov }
+    return path_join(path_join(path_join(_hb_home(api), ".gemini"), "config"), "code-mode-mcp-cache.json")
+}
+
+@shield
+fn _hb_is_self_entry(api: PxApi, name: str, cfg_json: str, self_exe_norm: str, self_py_norm: str) -> bool {
+    if str_eq(name, "code-mode") { return true }
+    if jx_obj_get_bool(cfg_json, "disabled", false) { return true }
+    if not jx_obj_get_bool(cfg_json, "enabled", true) { return true }
+    cmd := jx_obj_get_str(cfg_json, "command")
+    if str_len(cmd) > 0 and str_len(self_exe_norm) > 0 {
+        cn := px_norm_path(px_abs_path(api, cmd))
+        if str_eq(cn, self_exe_norm) { return true }
+    }
+    args_raw := jx_obj_get_raw(cfg_json, "args")
+    if str_len(args_raw) > 0 and str_byte(args_raw, 0) == 91 {
+        mut items := jx_arr_items(args_raw)
+        cnt := svec_len(items)
+        mut i := 0
+        mut hit := false
+        while i < cnt {
+            a := jx_unquote(svec_get(items, i))
+            if str_len(a) > 0 and str_byte(a, 0) != 45 {
+                an := px_norm_path(px_abs_path(api, a))
+                if (str_len(self_exe_norm) > 0 and str_eq(an, self_exe_norm)) or (str_len(self_py_norm) > 0 and str_eq(an, self_py_norm)) {
+                    hit = true
+                    break
+                }
+            }
+            i += 1
+        }
+        svec_free(move items)
+        if hit { return true }
+    }
+    return false
+}
+
+fn _hb_fingerprint(api: PxApi, cfg_json: str) -> str {
+    mut db := db_new(str_len(cfg_json) + 128)
+    db_push_str(mut db, cfg_json)
+    cmd := jx_obj_get_str(cfg_json, "command")
+    if str_len(cmd) > 0 {
+        st := px_file_stat_sig(api, cmd)
+        if str_len(st) > 0 {
+            db_push_byte(mut db, 124)
+            db_push_str(mut db, st)
+        }
+    }
+    args_raw := jx_obj_get_raw(cfg_json, "args")
+    if str_len(args_raw) > 0 and str_byte(args_raw, 0) == 91 {
+        mut items := jx_arr_items(args_raw)
+        cnt := svec_len(items)
+        mut i := 0
+        while i < cnt {
+            a := jx_unquote(svec_get(items, i))
+            if str_len(a) > 0 and str_byte(a, 0) != 45 {
+                st := px_file_stat_sig(api, a)
+                if str_len(st) > 0 {
+                    db_push_byte(mut db, 124)
+                    db_push_str(mut db, st)
+                }
+            }
+            i += 1
+        }
+        svec_free(move items)
+    }
+    h := sha256_str(db_take_str(move db))
+    return str_slice(h, 0, 24)
+}
+
+fn _hb_parse_mcp_file(path: str) -> str {
+    txt := fs_read_text(path) or ""
+    if str_len(txt) == 0 { return "" }
+    srvs := jx_obj_get_raw(txt, "mcpServers")
+    if str_len(srvs) > 0 and str_byte(srvs, 0) == 123 { return srvs }
+    return txt
+}
+
+fn _hb_add_server(mut hub: HbHub, name: str, cfg_json: str, cache_doc: str) {
+    if svec_contains(hub.srv_names, name) { return }
+    if _hb_is_self_entry(hub.api, name, cfg_json, hub.self_exe_norm, hub.self_py_norm) { return }
+    cmd := jx_obj_get_str(cfg_json, "command")
+    u1 := jx_obj_get_str(cfg_json, "url")
+    u2 := jx_obj_get_str(cfg_json, "serverUrl")
+    u3 := jx_obj_get_str(cfg_json, "httpUrl")
+    has_http := str_len(u1) > 0 or str_len(u2) > 0 or str_len(u3) > 0
+    if str_len(cmd) == 0 and not has_http { return }
+
+    fp := _hb_fingerprint(hub.api, cfg_json)
+    mut cached_tools := ""
+    mut is_cached := 0
+    if str_len(cache_doc) > 0 and not str_eq(px_env_get(hub.api, "CODE_MODE_MCP_CACHE"), "0") {
+        centry := jx_obj_get_raw(cache_doc, name)
+        if str_len(centry) > 0 and str_eq(jx_obj_get_str(centry, "fp"), fp) {
+            tarr := jx_obj_get_raw(centry, "tools")
+            if str_len(tarr) >= 2 and str_byte(tarr, 0) == 91 {
+                cached_tools = tarr
+                is_cached = 1
+            }
+        }
+    }
+
+    svec_push(mut hub.srv_names, name)
+    svec_push(mut hub.srv_attrs, hb_norm_name(name))
+    svec_push(mut hub.srv_cfgs, cfg_json)
+    svec_push(mut hub.srv_fps, fp)
+    svec_push(mut hub.srv_transports, if str_len(cmd) > 0 { "stdio" } else { "http" })
+    svec_push(mut hub.srv_tools_json, cached_tools)
+    svec_push(mut hub.srv_session_ids, "")
+    ibuf_push(hub.srv_connected, 0)
+    ibuf_push(hub.srv_cached, is_cached)
+    ibuf_push(hub.proc_pid, 0)
+    ibuf_push(hub.proc_h, 0)
+    ibuf_push(hub.proc_in_w, 0)
+    ibuf_push(hub.proc_out_r, 0)
+    ibuf_push(hub.proc_rb_ptr, 0)
+    ibuf_push(hub.proc_rb_len, 0)
+    ibuf_push(hub.proc_rb_cap, 0)
+}
+
+fn _hb_ingest_servers_obj(mut hub: HbHub, servers_obj: str, cache_doc: str) {
+    if str_len(servers_obj) < 2 or str_byte(servers_obj, 0) != 123 { return }
+    mut keys := jx_obj_keys(servers_obj)
+    cnt := svec_len(keys)
+    mut i := 0
+    while i < cnt {
+        k := "" + svec_get(keys, i)
+        v := jx_obj_get_raw(servers_obj, k)
+        if str_len(v) >= 2 and str_byte(v, 0) == 123 {
+            _hb_add_server(mut hub, k, v, cache_doc)
+        }
+        i += 1
+    }
+    svec_free(move keys)
+}
+
+fn hb_new(api: PxApi, self_exe: str, self_py: str) -> HbHub {
+    return HbHub(
+        api = api,
+        self_exe_norm = px_norm_path(px_abs_path(api, self_exe)),
+        self_py_norm = px_norm_path(px_abs_path(api, self_py)),
+        srv_names = svec_new(16, 512),
+        srv_attrs = svec_new(16, 512),
+        srv_cfgs = svec_new(16, 2048),
+        srv_fps = svec_new(16, 512),
+        srv_transports = svec_new(16, 256),
+        srv_tools_json = svec_new(16, 8192),
+        srv_session_ids = svec_new(16, 256),
+        srv_connected = ibuf_new(32),
+        srv_cached = ibuf_new(32),
+        proc_pid = ibuf_new(32),
+        proc_h = ibuf_new(32),
+        proc_in_w = ibuf_new(32),
+        proc_out_r = ibuf_new(32),
+        proc_rb_ptr = ibuf_new(32),
+        proc_rb_len = ibuf_new(32),
+        proc_rb_cap = ibuf_new(32),
+        rpc_seq = 1
+    )
+}
+
+fn _hb_close_proc_idx(mut hub: HbHub, idx: i64) {
+    h_p := ibuf_get(hub.proc_h, idx)
+    pid := ibuf_get(hub.proc_pid, idx)
+    h_in := ibuf_get(hub.proc_in_w, idx)
+    h_out := ibuf_get(hub.proc_out_r, idx)
+    rb_p := ibuf_get(hub.proc_rb_ptr, idx)
+    if h_p != 0 {
+        rc := ffi_call2(hub.api.f_wait, h_p, 0) & 0xFFFFFFFF
+        if rc == 258 {
+            if pid > 0 { _ := os_exec(f"taskkill /F /T /PID {pid} > NUL 2>&1") }
+            _ := ffi_call2(hub.api.f_term, h_p, 1)
+            _ := ffi_call2(hub.api.f_wait, h_p, 1000)
+        }
+        _ := ffi_call1(hub.api.f_close, h_p)
+    }
+    if h_in != 0 { _ := ffi_call1(hub.api.f_close, h_in) }
+    if h_out != 0 { _ := ffi_call1(hub.api.f_close, h_out) }
+    if rb_p != 0 { ffi_free(rb_p) }
+    ibuf_set(hub.proc_pid, idx, 0)
+    ibuf_set(hub.proc_h, idx, 0)
+    ibuf_set(hub.proc_in_w, idx, 0)
+    ibuf_set(hub.proc_out_r, idx, 0)
+    ibuf_set(hub.proc_rb_ptr, idx, 0)
+    ibuf_set(hub.proc_rb_len, idx, 0)
+    ibuf_set(hub.proc_rb_cap, idx, 0)
+    ibuf_set(hub.srv_connected, idx, 0)
+}
+
+fn hb_close_all(mut hub: HbHub) {
+    cnt := svec_len(hub.srv_names)
+    mut i := 0
+    while i < cnt {
+        _hb_close_proc_idx(mut hub, i)
+        i += 1
+    }
+}
+
+fn hb_free(move hub: HbHub) {
+    svec_free(move hub.srv_names)
+    svec_free(move hub.srv_attrs)
+    svec_free(move hub.srv_cfgs)
+    svec_free(move hub.srv_fps)
+    svec_free(move hub.srv_transports)
+    svec_free(move hub.srv_tools_json)
+    svec_free(move hub.srv_session_ids)
+    buf_free(move hub.srv_connected)
+    buf_free(move hub.srv_cached)
+    buf_free(move hub.proc_pid)
+    buf_free(move hub.proc_h)
+    buf_free(move hub.proc_in_w)
+    buf_free(move hub.proc_out_r)
+    buf_free(move hub.proc_rb_ptr)
+    buf_free(move hub.proc_rb_len)
+    buf_free(move hub.proc_rb_cap)
+}
+
+fn hb_save_cache(hub: HbHub) {
+    if str_eq(px_env_get(hub.api, "CODE_MODE_MCP_CACHE"), "0") { return }
+    cpath := hb_cache_path(hub.api)
+    _ := fs_mkdir_all(px_dirname(cpath))
+    mut db := db_new(4096)
+    db_push_byte(mut db, 123)
+    cnt := svec_len(hub.srv_names)
+    mut i := 0
+    while i < cnt {
+        tjson := svec_get(hub.srv_tools_json, i)
+        if str_len(tjson) >= 2 and str_byte(tjson, 0) == 91 {
+            jx_sep(mut db)
+            db_push_byte(mut db, 34)
+            jx_push_escaped(mut db, svec_get(hub.srv_names, i))
+            db_push_str(mut db, "\":{")
+            jx_kv_str(mut db, "fp", svec_get(hub.srv_fps, i))
+            jx_kv_raw(mut db, "tools", tjson)
+            db_push_byte(mut db, 125)
+        }
+        i += 1
+    }
+    db_push_byte(mut db, 125)
+    _ := fs_atomic_write(cpath, db_take_str(move db))
+}
+
+fn hb_reload(mut hub: HbHub) {
+    hb_close_all(mut hub)
+    // Reset arrays cleanly via truncate/re-alloc
+    svec_free(move hub.srv_names); hub.srv_names = svec_new(16, 512)
+    svec_free(move hub.srv_attrs); hub.srv_attrs = svec_new(16, 512)
+    svec_free(move hub.srv_cfgs); hub.srv_cfgs = svec_new(16, 2048)
+    svec_free(move hub.srv_fps); hub.srv_fps = svec_new(16, 512)
+    svec_free(move hub.srv_transports); hub.srv_transports = svec_new(16, 256)
+    svec_free(move hub.srv_tools_json); hub.srv_tools_json = svec_new(16, 8192)
+    svec_free(move hub.srv_session_ids); hub.srv_session_ids = svec_new(16, 256)
+    ibuf_truncate(hub.srv_connected, 0)
+    ibuf_truncate(hub.srv_cached, 0)
+    ibuf_truncate(hub.proc_pid, 0)
+    ibuf_truncate(hub.proc_h, 0)
+    ibuf_truncate(hub.proc_in_w, 0)
+    ibuf_truncate(hub.proc_out_r, 0)
+    ibuf_truncate(hub.proc_rb_ptr, 0)
+    ibuf_truncate(hub.proc_rb_len, 0)
+    ibuf_truncate(hub.proc_rb_cap, 0)
+
+    if str_eq(px_env_get(hub.api, "CODE_MODE_NO_UPSTREAMS"), "1") { return }
+
+    cache_doc := if str_eq(px_env_get(hub.api, "CODE_MODE_MCP_CACHE"), "0") { "" } else { (fs_read_text(hb_cache_path(hub.api)) or "") }
+    override := px_env_get(hub.api, "CODE_MODE_MCP_CONFIG")
+    if str_len(override) > 0 {
+        if str_byte(override, 0) == 123 {
+            srvs := jx_obj_get_raw(override, "mcpServers")
+            _hb_ingest_servers_obj(mut hub, if str_len(srvs) > 0 { srvs } else { override }, cache_doc)
+            return
+        }
+        // Split by ';'
+        mut start := 0
+        ol := str_len(override)
+        while start <= ol {
+            semi := str_find_byte(override, 59, start)
+            end_i := if semi < 0 { ol } else { semi }
+            p := str_slice(override, start, end_i)
+            if str_len(p) > 0 and fs_is_file(p) {
+                _hb_ingest_servers_obj(mut hub, _hb_parse_mcp_file(p), cache_doc)
+            }
+            if semi < 0 { break }
+            start = semi + 1
+        }
+        return
+    }
+
+    home := _hb_home(hub.api)
+    appdata := px_env_get(hub.api, "APPDATA")
+    mut cands := svec_new(12, 1024)
+    svec_push(mut cands, hb_default_upstreams_path(hub.api))
+    svec_push(mut cands, path_join(path_join(path_join(home, ".gemini"), "config"), "mcp_config.json"))
+    svec_push(mut cands, path_join(path_join(path_join(home, ".gemini"), "antigravity"), "mcp_config.json"))
+    svec_push(mut cands, path_join(path_join(home, ".antigravity"), "mcp.json"))
+    if str_len(appdata) > 0 {
+        svec_push(mut cands, path_join(path_join(path_join(appdata, "Antigravity"), "User"), "mcp.json"))
+        svec_push(mut cands, path_join(path_join(path_join(appdata, "Antigravity IDE"), "User"), "mcp.json"))
+    }
+    svec_push(mut cands, path_join(path_join(home, ".cursor"), "mcp.json"))
+
+    ccnt := svec_len(cands)
+    mut ci := 0
+    while ci < ccnt {
+        cp := "" + svec_get(cands, ci)
+        if fs_is_file(cp) {
+            _hb_ingest_servers_obj(mut hub, _hb_parse_mcp_file(cp), cache_doc)
+        }
+        ci += 1
+    }
+    svec_free(move cands)
+}
+
+fn _hb_find_server(hub: HbHub, name: str) -> i64 {
+    cnt := svec_len(hub.srv_names)
+    mut i := 0
+    while i < cnt {
+        if str_eq(svec_get(hub.srv_names, i), name) { return i }
+        i += 1
+    }
+    norm := hb_norm_name(name)
+    i = 0
+    while i < cnt {
+        if str_eq(svec_get(hub.srv_attrs, i), norm) { return i }
+        i += 1
+    }
+    return -1
+}
+
+// --- Stdio & HTTP Upstream RPC ---
+
+fn _hb_idx_is_alive(hub: HbHub, idx: i64) -> bool {
+    h_p := ibuf_get(hub.proc_h, idx)
+    if h_p == 0 { return false }
+    rc := ffi_call2(hub.api.f_wait, h_p, 0) & 0xFFFFFFFF
+    return rc == 258
+}
+
+fn _hb_idx_write_line(hub: HbHub, idx: i64, line: str) -> bool {
+    h_in := ibuf_get(hub.proc_in_w, idx)
+    if h_in == 0 { return false }
+    mut db := db_new(str_len(line) + 4)
+    db_push_str(mut db, line)
+    db_push_byte(mut db, 10)
+    nw_box := ffi_alloc(16)
+    av := ffi_alloc(64)
+    mut sent := 0
+    mut ok_all := true
+    while sent < db.len {
+        unsafe {
+            ptr_write_i64(nw_box, 0, 0)
+            ptr_write_i64(av, 0, h_in)
+            ptr_write_i64(av, 1, db.ptr + sent)
+            ptr_write_i64(av, 2, db.len - sent)
+            ptr_write_i64(av, 3, nw_box)
+            ptr_write_i64(av, 4, 0)
+            ok_w := (c_call_v(hub.api.f_wf, 5, av) & 0xFFFFFFFF) != 0
+            nw := ptr_read_i64(nw_box, 0) & 0xFFFFFFFF
+            if not ok_w or nw <= 0 { ok_all = false; break }
+            sent += nw
+        }
+    }
+    ffi_free(av)
+    ffi_free(nw_box)
+    db_free(move db)
+    return ok_all
+}
+
+fn _hb_idx_read_line_timeout(mut hub: HbHub, idx: i64, timeout_ms: i64) -> str ! i64 {
+    h_out := ibuf_get(hub.proc_out_r, idx)
+    if h_out == 0 { return err(-1) }
+    mut rb := DynBuf(
+        ptr = ibuf_get(hub.proc_rb_ptr, idx),
+        len = ibuf_get(hub.proc_rb_len, idx),
+        cap = ibuf_get(hub.proc_rb_cap, idx)
+    )
+    t_end := clock_ns() + timeout_ms * 1000000
+    avail_box := ffi_alloc(16)
+    nread_box := ffi_alloc(16)
+    av := ffi_alloc(64)
+    mut out_s := ""
+    mut got := false
+    mut broken := false
+    mut idle_spins := 0
+
+    while true {
+        // Check buffered newline
+        mut nl := -1
+        mut i := 0
+        while i < rb.len {
+            unsafe {
+                if ptr_read_u8(rb.ptr, i) == 10 { nl = i; break }
+            }
+            i += 1
+        }
+        if nl >= 0 {
+            mut clean := nl
+            if clean > 0 {
+                unsafe {
+                    if ptr_read_u8(rb.ptr, clean - 1) == 13 { clean -= 1 }
+                }
+            }
+            if clean > 0 {
+                mut tmp := db_new(clean + 4)
+                db_push_raw(mut tmp, rb.ptr, clean)
+                out_s = db_take_str(move tmp)
+            }
+            db_consume_prefix(mut rb, nl + 1)
+            got = true
+            break
+        }
+        if clock_ns() >= t_end { break }
+        unsafe {
+            ptr_write_i64(avail_box, 0, 0)
+            ptr_write_i64(av, 0, h_out)
+            ptr_write_i64(av, 1, 0)
+            ptr_write_i64(av, 2, 0)
+            ptr_write_i64(av, 3, 0)
+            ptr_write_i64(av, 4, avail_box)
+            ptr_write_i64(av, 5, 0)
+            ok_pk := (c_call_v(hub.api.f_peek, 6, av) & 0xFFFFFFFF) != 0
+            if not ok_pk { broken = true; break }
+            avail := ptr_read_i64(avail_box, 0) & 0xFFFFFFFF
+            if avail > 0 {
+                idle_spins = 0
+                to_read := if avail > 65536 { 65536 } else { avail }
+                chunk := ffi_alloc(to_read + 8)
+                ptr_write_i64(nread_box, 0, 0)
+                ptr_write_i64(av, 0, h_out)
+                ptr_write_i64(av, 1, chunk)
+                ptr_write_i64(av, 2, to_read)
+                ptr_write_i64(av, 3, nread_box)
+                ptr_write_i64(av, 4, 0)
+                ok_rf := (c_call_v(hub.api.f_rf, 5, av) & 0xFFFFFFFF) != 0
+                nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                if ok_rf and nr > 0 {
+                    db_push_raw(mut rb, chunk, nr)
+                } else {
+                    broken = true
+                }
+                ffi_free(chunk)
+                if broken { break }
+            } else if idle_spins < 500 {
+                idle_spins += 1
+                if (idle_spins & 15) == 0 {
+                    sleep_ms(0)
+                } else {
+                    cpu_pause()
+                }
+            } else {
+                sleep_ms(1)
+            }
+        }
+    }
+
+    ffi_free(av)
+    ffi_free(nread_box)
+    ffi_free(avail_box)
+    ibuf_set(hub.proc_rb_ptr, idx, rb.ptr)
+    ibuf_set(hub.proc_rb_len, idx, rb.len)
+    ibuf_set(hub.proc_rb_cap, idx, rb.cap)
+    if got { return ok(out_s) }
+    if broken { return err(-2) }
+    return err(-3) // timeout
+}
+
+fn _hb_http_post(hub: HbHub, idx: i64, body: str) -> str ! i64 {
+    cfg := svec_get(hub.srv_cfgs, idx)
+    mut raw_url := jx_obj_get_str(cfg, "url")
+    if str_len(raw_url) == 0 { raw_url = jx_obj_get_str(cfg, "serverUrl") }
+    if str_len(raw_url) == 0 { raw_url = jx_obj_get_str(cfg, "httpUrl") }
+    u := url_parse(raw_url) or return err(-10)
+    full_path := if str_len(u.query) > 0 { f"{u.path}?{u.query}" } else { u.path }
+    sid := svec_get(hub.srv_session_ids, idx)
+
+    mut hdr_db := db_new(512)
+    db_push_str(mut hdr_db, "Content-Type: application/json\r\nAccept: application/json, text/event-stream")
+    if str_len(sid) > 0 {
+        db_push_str(mut hdr_db, "\r\nMcp-Session-Id: ")
+        db_push_str(mut hdr_db, sid)
+    }
+    h_obj := jx_obj_get_raw(cfg, "headers")
+    if str_len(h_obj) >= 2 and str_byte(h_obj, 0) == 123 {
+        mut hkeys := jx_obj_keys(h_obj)
+        hc := svec_len(hkeys)
+        mut hi := 0
+        while hi < hc {
+            hk := "" + svec_get(hkeys, hi)
+            hv := jx_obj_get_str(h_obj, hk)
+            db_push_str(mut hdr_db, "\r\n")
+            db_push_str(mut hdr_db, hk)
+            db_push_str(mut hdr_db, ": ")
+            db_push_str(mut hdr_db, hv)
+            hi += 1
+        }
+        svec_free(move hkeys)
+    }
+    hdrs_s := db_take_str(move hdr_db)
+
+    mut resp_body := ""
+    if str_eq(u.scheme, "https") {
+        port := if u.port > 0 { u.port } else { 443 }
+        hr := https_request("POST", u.host, port, full_path, hdrs_s, body) or return err(-11)
+        resp_body = hr.body
+    } else {
+        port := if u.port > 0 { u.port } else { 80 }
+        s := tcp_connect(u.host, port) or return err(-12)
+        _ := tcp_set_timeout_ms(s, 30000)
+        mut req := db_new(str_len(body) + str_len(hdrs_s) + 256)
+        db_push_str(mut req, f"POST {full_path} HTTP/1.1\r\nHost: {u.host}:{port}\r\nConnection: close\r\n{hdrs_s}\r\nContent-Length: {str_len(body)}\r\n\r\n{body}")
+        _ := tcp_send_str(s, db_take_str(move req)) or -1
+        mut raw_r := db_new(4096)
+        while true {
+            ch := tcp_recv(s, 8192) or buf_new(0)
+            cl := buf_len(ch)
+            if cl <= 0 { buf_free(move ch); break }
+            db_push_str(mut raw_r, buf_slice_str(ch, 0, cl))
+            buf_free(move ch)
+        }
+        tcp_close(s)
+        full := db_take_str(move raw_r)
+        sep := str_find(full, "\r\n\r\n", 0)
+        resp_body = if sep >= 0 { str_slice(full, sep + 4, str_len(full)) } else { full }
+    }
+
+    // Handle SSE `data: {...}`
+    if str_find(resp_body, "data:", 0) >= 0 {
+        mut last_json := ""
+        mut pos := 0
+        rn := str_len(resp_body)
+        while pos < rn {
+            nl := str_find_byte(resp_body, 10, pos)
+            end_i := if nl < 0 { rn } else { nl }
+            mut line := str_slice(resp_body, pos, end_i)
+            ll := str_len(line)
+            if ll > 0 and str_byte(line, ll - 1) == 13 { line = str_slice(line, 0, ll - 1) }
+            if str_len(line) >= 5 and str_eq(str_slice(line, 0, 5), "data:") {
+                chunk := str_slice(line, jx_skip_ws(line, 5), str_len(line))
+                if str_len(chunk) > 0 and str_byte(chunk, 0) == 123 { last_json = chunk }
+            }
+            if nl < 0 { break }
+            pos = nl + 1
+        }
+        if str_len(last_json) > 0 { return ok(last_json) }
+    }
+    return ok(resp_body)
+}
+
+fn _hb_rpc(mut hub: HbHub, idx: i64, method: str, params_json: str, timeout_s: i64) -> str ! i64 {
+    req_id := hub.rpc_seq
+    hub.rpc_seq = hub.rpc_seq + 1
+    mut db := db_new(str_len(params_json) + 128)
+    db_push_str(mut db, "{")
+    jx_kv_str(mut db, "jsonrpc", "2.0")
+    jx_kv_i64(mut db, "id", req_id)
+    jx_kv_str(mut db, "method", method)
+    jx_kv_raw(mut db, "params", if str_len(params_json) > 0 { params_json } else { "{}" })
+    db_push_byte(mut db, 125)
+    payload := db_take_str(move db)
+
+    if str_eq(svec_get(hub.srv_transports, idx), "http") {
+        resp := _hb_http_post(hub, idx, payload) or return err(-20)
+        err_raw := jx_obj_get_raw(resp, "error")
+        if str_len(err_raw) > 0 and not str_eq(err_raw, "null") {
+            emsg := jx_obj_get_str(err_raw, "message")
+            return ok(f"__ERR__:{if str_len(emsg) > 0 { emsg } else { err_raw }}")
+        }
+        return ok(jx_obj_get_raw(resp, "result"))
+    }
+
+    if not _hb_idx_write_line(hub, idx, payload) { return err(-21) }
+    t_end := clock_ns() + timeout_s * 1000000000
+    while clock_ns() < t_end {
+        rem_ms := (t_end - clock_ns()) / 1000000
+        line := _hb_idx_read_line_timeout(mut hub, idx, if rem_ms < 1 { 1 } else { rem_ms }) or return err(-22)
+        trimmed_pos := jx_skip_ws(line, 0)
+        if trimmed_pos >= str_len(line) or str_byte(line, trimmed_pos) != 123 { continue }
+        rid := jx_obj_get_i64(line, "id", -999999)
+        if rid != req_id { continue }
+        err_raw := jx_obj_get_raw(line, "error")
+        if str_len(err_raw) > 0 and not str_eq(err_raw, "null") {
+            emsg := jx_obj_get_str(err_raw, "message")
+            return ok(f"__ERR__:{if str_len(emsg) > 0 { emsg } else { err_raw }}")
+        }
+        return ok(jx_obj_get_raw(line, "result"))
+    }
+    return err(-23)
+}
+
+fn _hb_ensure_connected(mut hub: HbHub, idx: i64) -> bool {
+    is_http := str_eq(svec_get(hub.srv_transports, idx), "http")
+    if not is_http and _hb_idx_is_alive(hub, idx) and ibuf_get(hub.srv_connected, idx) == 1 {
+        return true
+    }
+    if is_http and ibuf_get(hub.srv_connected, idx) == 1 {
+        return true
+    }
+
+    if not is_http {
+        _hb_close_proc_idx(mut hub, idx)
+        cfg := svec_get(hub.srv_cfgs, idx)
+        cmd := jx_obj_get_str(cfg, "command")
+        cwd := jx_obj_get_str(cfg, "cwd")
+        mut args := svec_new(8, 256)
+        args_raw := jx_obj_get_raw(cfg, "args")
+        if str_len(args_raw) >= 2 and str_byte(args_raw, 0) == 91 {
+            mut items := jx_arr_items(args_raw)
+            ac := svec_len(items)
+            mut ai := 0
+            while ai < ac {
+                svec_push(mut args, jx_unquote(svec_get(items, ai)))
+                ai += 1
+            }
+            svec_free(move items)
+        }
+        cmdline := px_build_cmdline(cmd, args)
+        svec_free(move args)
+
+        mut ek := svec_new(8, 128)
+        mut ev := svec_new(8, 256)
+        svec_push(mut ek, "PYTHONUTF8"); svec_push(mut ev, "1")
+        svec_push(mut ek, "CODE_MODE_NO_UPSTREAMS"); svec_push(mut ev, "1")
+        eobj := jx_obj_get_raw(cfg, "env")
+        if str_len(eobj) >= 2 and str_byte(eobj, 0) == 123 {
+            mut ekeys := jx_obj_keys(eobj)
+            ec := svec_len(ekeys)
+            mut ei := 0
+            while ei < ec {
+                ek_name := "" + svec_get(ekeys, ei)
+                svec_push(mut ek, ek_name)
+                svec_push(mut ev, jx_obj_get_str(eobj, ek_name))
+                ei += 1
+            }
+            svec_free(move ekeys)
+        }
+        mut p := px_spawn_pipes(hub.api, cmdline, cwd, ek, ev) or px_proc_empty()
+        svec_free(move ek)
+        svec_free(move ev)
+        if not p.alive {
+            db_free(move p.read_buf)
+            return false
+        }
+        ibuf_set(hub.proc_pid, idx, p.pid)
+        ibuf_set(hub.proc_h, idx, p.h_proc)
+        ibuf_set(hub.proc_in_w, idx, p.h_stdin_w)
+        ibuf_set(hub.proc_out_r, idx, p.h_stdout_r)
+        ibuf_set(hub.proc_rb_ptr, idx, p.read_buf.ptr)
+        ibuf_set(hub.proc_rb_len, idx, p.read_buf.len)
+        ibuf_set(hub.proc_rb_cap, idx, p.read_buf.cap)
+    }
+
+    init_params := "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"code-mode-hub\",\"version\":\"2.0.0\"}}"
+    init_res := _hb_rpc(mut hub, idx, "initialize", init_params, 30) or ""
+    if str_len(init_res) == 0 or (str_len(init_res) >= 8 and str_eq(str_slice(init_res, 0, 8), "__ERR__:")) {
+        _hb_close_proc_idx(mut hub, idx)
+        return false
+    }
+    if not is_http {
+        _ := _hb_idx_write_line(hub, idx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}")
+    }
+    ibuf_set(hub.srv_connected, idx, 1)
+    return true
+}
+
+fn _hb_svec_replace(move sv: StrVec, idx: i64, val: str) -> StrVec {
+    n := svec_len(sv)
+    mut out := svec_new(n + 2, 1024)
+    mut i := 0
+    while i < n {
+        if i == idx { svec_push(mut out, val) } else { svec_push(mut out, "" + svec_get(sv, i)) }
+        i += 1
+    }
+    svec_free(move sv)
+    return out
+}
+
+fn _hb_fetch_all_tools(mut hub: HbHub, idx: i64) -> str ! i64 {
+    if not _hb_ensure_connected(mut hub, idx) { return err(-30) }
+    mut all_db := db_new(4096)
+    db_push_byte(mut all_db, 91)
+    mut cursor := ""
+    while true {
+        params := if str_len(cursor) > 0 { f"{{\"cursor\":\"{cursor}\"}}" } else { "{}" }
+        res := _hb_rpc(mut hub, idx, "tools/list", params, 30) or ""
+        if str_len(res) == 0 or (str_len(res) >= 8 and str_eq(str_slice(res, 0, 8), "__ERR__:")) {
+            db_free(move all_db)
+            return err(-31)
+        }
+        tarr := jx_obj_get_raw(res, "tools")
+        if str_len(tarr) >= 2 and str_byte(tarr, 0) == 91 {
+            mut items := jx_arr_items(tarr)
+            ic := svec_len(items)
+            mut ii := 0
+            while ii < ic {
+                jx_sep(mut all_db)
+                db_push_str(mut all_db, svec_get(items, ii))
+                ii += 1
+            }
+            svec_free(move items)
+        }
+        cursor = jx_obj_get_str(res, "nextCursor")
+        if str_len(cursor) == 0 { break }
+    }
+    db_push_byte(mut all_db, 93)
+    tools_s := db_take_str(move all_db)
+    hub.srv_tools_json = _hb_svec_replace(move hub.srv_tools_json, idx, tools_s)
+    ibuf_set(hub.srv_cached, idx, 0)
+    hb_save_cache(hub)
+    return ok(tools_s)
+}
+
+fn _hb_tools_for_idx(mut hub: HbHub, idx: i64, refresh: bool) -> str ! i64 {
+    if not refresh {
+        cur := svec_get(hub.srv_tools_json, idx)
+        if str_len(cur) >= 2 and str_byte(cur, 0) == 91 {
+            return ok(cur)
+        }
+    }
+    return _hb_fetch_all_tools(mut hub, idx)
+}
+
+// --- Typed Signature & Description Formatting ---
+
+fn _hb_schema_type(prop_json: str) -> str {
+    if str_len(prop_json) < 2 { return "Any" }
+    enum_raw := jx_obj_get_raw(prop_json, "enum")
+    if str_len(enum_raw) >= 2 and str_byte(enum_raw, 0) == 91 {
+        mut eitems := jx_arr_items(enum_raw)
+        ec := svec_len(eitems)
+        if ec > 0 {
+            mut db := db_new(128)
+            lim := if ec > 6 { 6 } else { ec }
+            mut i := 0
+            while i < lim {
+                if i > 0 { db_push_str(mut db, " | ") }
+                db_push_str(mut db, svec_get(eitems, i))
+                i += 1
+            }
+            if ec > 6 { db_push_str(mut db, " | ...") }
+            svec_free(move eitems)
+            return db_take_str(move db)
+        }
+        svec_free(move eitems)
+    }
+    t := jx_obj_get_str(prop_json, "type")
+    if str_eq(t, "string") { return "str" }
+    if str_eq(t, "integer") { return "int" }
+    if str_eq(t, "number") { return "float" }
+    if str_eq(t, "boolean") { return "bool" }
+    if str_eq(t, "object") { return "dict" }
+    if str_eq(t, "null") { return "None" }
+    if str_eq(t, "array") {
+        items_obj := jx_obj_get_raw(prop_json, "items")
+        inner := if str_len(items_obj) > 0 { _hb_schema_type(items_obj) } else { "Any" }
+        return f"list[{inner}]"
+    }
+    return "Any"
+}
+
+fn hb_format_signature(tool_json: str) -> str {
+    name := jx_obj_get_str(tool_json, "name")
+    schema := jx_obj_get_raw(tool_json, "inputSchema")
+    props := jx_obj_get_raw(schema, "properties")
+    req_raw := jx_obj_get_raw(schema, "required")
+    mut req_list := if str_len(req_raw) >= 2 and str_byte(req_raw, 0) == 91 { jx_arr_items(req_raw) } else { svec_new(2, 16) }
+
+    mut req_parts := db_new(256)
+    mut opt_parts := db_new(256)
+    if str_len(props) >= 2 and str_byte(props, 0) == 123 {
+        mut pkeys := jx_obj_keys(props)
+        pc := svec_len(pkeys)
+        mut pi := 0
+        while pi < pc {
+            pname := "" + svec_get(pkeys, pi)
+            pobj := jx_obj_get_raw(props, pname)
+            ptype := _hb_schema_type(pobj)
+            mut is_req := false
+            mut ri := 0
+            rcnt := svec_len(req_list)
+            while ri < rcnt {
+                if str_eq(jx_unquote(svec_get(req_list, ri)), pname) { is_req = true; break }
+                ri += 1
+            }
+            if is_req {
+                if req_parts.len > 0 { db_push_str(mut req_parts, ", ") }
+                db_push_str(mut req_parts, f"{pname}: {ptype}")
+            } else {
+                def_raw := jx_obj_get_raw(pobj, "default")
+                if opt_parts.len > 0 { db_push_str(mut opt_parts, ", ") }
+                if str_len(def_raw) > 0 {
+                    db_push_str(mut opt_parts, f"{pname}: {ptype} = {def_raw}")
+                } else {
+                    db_push_str(mut opt_parts, f"{pname}: {ptype} = None")
+                }
+            }
+            pi += 1
+        }
+        svec_free(move pkeys)
+    }
+    svec_free(move req_list)
+
+    mut out := db_new(str_len(name) + req_parts.len + opt_parts.len + 16)
+    db_push_str(mut out, name)
+    db_push_byte(mut out, 40)
+    if req_parts.len > 0 { db_push_str(mut out, db_to_str(req_parts)) }
+    if opt_parts.len > 0 {
+        if req_parts.len > 0 { db_push_str(mut out, ", ") }
+        db_push_str(mut out, db_to_str(opt_parts))
+    }
+    db_push_byte(mut out, 41)
+    db_free(move req_parts)
+    db_free(move opt_parts)
+    return db_take_str(move out)
+}
+
+fn hb_format_description(srv_name: str, tool_json: str) -> str {
+    name := jx_obj_get_str(tool_json, "name")
+    sig := hb_format_signature(tool_json)
+    desc := jx_obj_get_str(tool_json, "description")
+    schema := jx_obj_get_raw(tool_json, "inputSchema")
+    props := jx_obj_get_raw(schema, "properties")
+    req_raw := jx_obj_get_raw(schema, "required")
+    mut req_list := if str_len(req_raw) >= 2 and str_byte(req_raw, 0) == 91 { jx_arr_items(req_raw) } else { svec_new(2, 16) }
+
+    mut out := db_new(1024)
+    db_push_str(mut out, f"{srv_name}.{sig}")
+    if str_len(desc) > 0 { db_push_str(mut out, f"\n  {desc}") }
+    if str_len(props) >= 2 and str_byte(props, 0) == 123 {
+        db_push_str(mut out, "\nParameters:")
+        mut pkeys := jx_obj_keys(props)
+        pc := svec_len(pkeys)
+        mut pi := 0
+        while pi < pc {
+            pname := "" + svec_get(pkeys, pi)
+            pobj := jx_obj_get_raw(props, pname)
+            ptype := _hb_schema_type(pobj)
+            mut is_req := false
+            mut ri := 0
+            rcnt := svec_len(req_list)
+            while ri < rcnt {
+                if str_eq(jx_unquote(svec_get(req_list, ri)), pname) { is_req = true; break }
+                ri += 1
+            }
+            req_tag := if is_req { "required" } else { "optional" }
+            def_raw := jx_obj_get_raw(pobj, "default")
+            def_info := if str_len(def_raw) > 0 { f", default={def_raw}" } else { "" }
+            pdesc := jx_obj_get_str(pobj, "description")
+            db_push_str(mut out, f"\n  - {pname} ({ptype}, {req_tag}{def_info}): {pdesc}")
+            pi += 1
+        }
+        svec_free(move pkeys)
+    }
+    svec_free(move req_list)
+    db_push_str(mut out, f"\nExample: mcp.{hb_norm_name(srv_name)}.{hb_norm_name(name)}(...)")
+    return db_take_str(move out)
+}
+
+// --- High-level Hub Operations returning serialized JSON result payloads ---
+
+fn hb_servers_json(hub: HbHub) -> str {
+    mut db := db_new(1024)
+    db_push_byte(mut db, 91)
+    cnt := svec_len(hub.srv_names)
+    mut i := 0
+    while i < cnt {
+        jx_sep(mut db)
+        tjson := svec_get(hub.srv_tools_json, i)
+        mut tcnt_raw := "null"
+        if str_len(tjson) >= 2 and str_byte(tjson, 0) == 91 {
+            mut tmp := jx_arr_items(tjson)
+            tcnt_raw = f"{svec_len(tmp)}"
+            svec_free(move tmp)
+        }
+        conn := if str_eq(svec_get(hub.srv_transports, i), "http") { ibuf_get(hub.srv_connected, i) == 1 } else { _hb_idx_is_alive(hub, i) and ibuf_get(hub.srv_connected, i) == 1 }
+        db_push_byte(mut db, 123)
+        jx_kv_str(mut db, "name", svec_get(hub.srv_names, i))
+        jx_kv_str(mut db, "attr", svec_get(hub.srv_attrs, i))
+        jx_kv_str(mut db, "transport", svec_get(hub.srv_transports, i))
+        jx_kv_bool(mut db, "connected", conn)
+        jx_kv_bool(mut db, "cached", ibuf_get(hub.srv_cached, i) == 1)
+        jx_kv_raw(mut db, "tool_count", tcnt_raw)
+        db_push_byte(mut db, 125)
+        i += 1
+    }
+    db_push_byte(mut db, 93)
+    return db_take_str(move db)
+}
+
+fn hb_list_tools_json(mut hub: HbHub, server: str, refresh: bool) -> str ! i64 {
+    idx := _hb_find_server(hub, server)
+    if idx < 0 { return err(-40) }
+    tarr := _hb_tools_for_idx(mut hub, idx, refresh) or return err(-41)
+    mut items := jx_arr_items(tarr)
+    ic := svec_len(items)
+    mut db := db_new(ic * 128 + 64)
+    db_push_byte(mut db, 91)
+    mut i := 0
+    while i < ic {
+        tj := svec_get(items, i)
+        tname := jx_obj_get_str(tj, "name")
+        tdesc := jx_obj_get_str(tj, "description")
+        jx_sep(mut db)
+        db_push_byte(mut db, 123)
+        jx_kv_str(mut db, "name", tname)
+        jx_kv_str(mut db, "attr", hb_norm_name(tname))
+        jx_kv_str(mut db, "signature", hb_format_signature(tj))
+        jx_kv_str(mut db, "description", tdesc)
+        db_push_byte(mut db, 125)
+        i += 1
+    }
+    db_push_byte(mut db, 93)
+    svec_free(move items)
+    return ok(db_take_str(move db))
+}
+
+fn hb_search_json(mut hub: HbHub, query: str, server_filter: str, limit: i64) -> str {
+    q_low := _hb_lower_ascii(query)
+    mut terms := svec_new(8, 128)
+    mut pos := 0
+    qn := str_len(q_low)
+    while pos < qn {
+        while pos < qn and (str_byte(q_low, pos) == 32 or str_byte(q_low, pos) == 9) { pos += 1 }
+        if pos >= qn { break }
+        st := pos
+        while pos < qn and str_byte(q_low, pos) != 32 and str_byte(q_low, pos) != 9 { pos += 1 }
+        svec_push(mut terms, str_slice(q_low, st, pos))
+    }
+    tcnt := svec_len(terms)
+
+    mut match_scores := ibuf_new(256)
+    mut match_srvs := svec_new(256, 1024)
+    mut match_tools := svec_new(256, 4096)
+
+    scnt := svec_len(hub.srv_names)
+    mut si := 0
+    while si < scnt {
+        sname := "" + svec_get(hub.srv_names, si)
+        if str_len(server_filter) > 0 {
+            f_idx := _hb_find_server(hub, server_filter)
+            if f_idx != si { si += 1; continue }
+        }
+        tarr := _hb_tools_for_idx(mut hub, si, false) or "[]"
+        mut items := jx_arr_items(tarr)
+        ic := svec_len(items)
+        mut ii := 0
+        while ii < ic {
+            tj := svec_get(items, ii)
+            tname_orig := jx_obj_get_str(tj, "name")
+            tname := _hb_lower_ascii(tname_orig)
+            tdesc := _hb_lower_ascii(jx_obj_get_str(tj, "description"))
+            props := _hb_lower_ascii(jx_obj_get_raw(jx_obj_get_raw(tj, "inputSchema"), "properties"))
+            hay := f"{_hb_lower_ascii(sname)} {tname} {tdesc} {props}"
+
+            mut all_ok := true
+            mut score := 0
+            if tcnt > 0 {
+                mut ti := 0
+                while ti < tcnt {
+                    term := svec_get(terms, ti)
+                    if str_find(hay, term, 0) < 0 { all_ok = false; break }
+                    if str_find(tname, term, 0) >= 0 { score += 20 }
+                    if str_find(props, term, 0) >= 0 { score += 10 }
+                    if str_find(tdesc, term, 0) >= 0 { score += 5 }
+                    ti += 1
+                }
+                if all_ok {
+                    if str_eq(tname, q_low) { score += 100 }
+                    else if str_len(q_low) > 0 and str_find(tname, q_low, 0) == 0 { score += 50 }
+                }
+            }
+            if all_ok {
+                ibuf_push(match_scores, score)
+                svec_push(mut match_srvs, sname)
+                svec_push(mut match_tools, tj)
+            }
+            ii += 1
+        }
+        svec_free(move items)
+        si += 1
+    }
+    svec_free(move terms)
+
+    // Selection top-K by descending score
+    mcnt := ibuf_len(match_scores)
+    mut used := ibuf_new(mcnt + 2)
+    mut ui := 0
+    while ui < mcnt { ibuf_push(used, 0); ui += 1 }
+
+    mut out := db_new(2048)
+    db_push_byte(mut out, 91)
+    mut emitted := 0
+    while emitted < limit and emitted < mcnt {
+        mut best_idx := -1
+        mut best_sc := -1
+        mut k := 0
+        while k < mcnt {
+            if ibuf_get(used, k) == 0 {
+                sc := ibuf_get(match_scores, k)
+                if sc > best_sc {
+                    best_sc = sc
+                    best_idx = k
+                }
+            }
+            k += 1
+        }
+        if best_idx < 0 { break }
+        ibuf_set(used, best_idx, 1)
+        tj := svec_get(match_tools, best_idx)
+        srv := svec_get(match_srvs, best_idx)
+        desc := jx_obj_get_str(tj, "description")
+        nl := str_find_byte(desc, 10, 0)
+        first_line := if nl >= 0 { str_slice(desc, 0, nl) } else { desc }
+        short_desc := if str_len(first_line) > 180 { str_slice(first_line, 0, 180) } else { first_line }
+        jx_sep(mut out)
+        db_push_byte(mut out, 123)
+        jx_kv_str(mut out, "server", srv)
+        jx_kv_str(mut out, "tool", jx_obj_get_str(tj, "name"))
+        jx_kv_str(mut out, "signature", hb_format_signature(tj))
+        jx_kv_str(mut out, "description", short_desc)
+        db_push_byte(mut out, 125)
+        emitted += 1
+    }
+    db_push_byte(mut out, 93)
+    buf_free(move used)
+    buf_free(move match_scores)
+    svec_free(move match_srvs)
+    svec_free(move match_tools)
+    return db_take_str(move out)
+}
+
+fn hb_describe_str(mut hub: HbHub, target: str, tool_in: str) -> str ! i64 {
+    mut srv := target
+    mut tool := tool_in
+    if str_len(tool) == 0 {
+        sl := str_find_byte(target, 47, 0)
+        if sl >= 0 {
+            srv = str_slice(target, 0, sl)
+            tool = str_slice(target, sl + 1, str_len(target))
+        }
+    }
+    if str_len(tool) > 0 {
+        idx := _hb_find_server(hub, srv)
+        if idx < 0 { return err(-40) }
+        tarr := _hb_tools_for_idx(mut hub, idx, false) or return err(-41)
+        mut items := jx_arr_items(tarr)
+        ic := svec_len(items)
+        ntool := hb_norm_name(tool)
+        mut found_doc := ""
+        mut i := 0
+        while i < ic {
+            tj := svec_get(items, i)
+            tn := jx_obj_get_str(tj, "name")
+            if str_eq(tn, tool) or str_eq(hb_norm_name(tn), ntool) {
+                found_doc = hb_format_description(svec_get(hub.srv_names, idx), tj)
+                break
+            }
+            i += 1
+        }
+        svec_free(move items)
+        if str_len(found_doc) == 0 { return err(-42) }
+        return ok(found_doc)
+    }
+
+    ntarget := hb_norm_name(target)
+    mut db := db_new(1024)
+    scnt := svec_len(hub.srv_names)
+    mut si := 0
+    while si < scnt {
+        sname := "" + svec_get(hub.srv_names, si)
+        tarr := _hb_tools_for_idx(mut hub, si, false) or "[]"
+        mut items := jx_arr_items(tarr)
+        ic := svec_len(items)
+        mut i := 0
+        while i < ic {
+            tj := svec_get(items, i)
+            tn := jx_obj_get_str(tj, "name")
+            if str_eq(tn, target) or str_eq(hb_norm_name(tn), ntarget) {
+                if db.len > 0 { db_push_str(mut db, "\n\n") }
+                db_push_str(mut db, hb_format_description(sname, tj))
+            }
+            i += 1
+        }
+        svec_free(move items)
+        si += 1
+    }
+    if db.len == 0 { db_free(move db); return err(-42) }
+    return ok(db_take_str(move db))
+}
+
+fn _hb_unwrap_to_json_field(res_json: str) -> str ! i64 {
+    if str_len(res_json) == 0 { return ok("null") }
+    if jx_obj_get_bool(res_json, "isError", false) {
+        c_arr := jx_obj_get_raw(res_json, "content")
+        mut msg := res_json
+        if str_len(c_arr) >= 2 and str_byte(c_arr, 0) == 91 {
+            mut items := jx_arr_items(c_arr)
+            mut mb := db_new(256)
+            ic := svec_len(items)
+            mut i := 0
+            while i < ic {
+                it := svec_get(items, i)
+                if str_eq(jx_obj_get_str(it, "type"), "text") {
+                    if mb.len > 0 { db_push_byte(mut mb, 10) }
+                    db_push_str(mut mb, jx_obj_get_str(it, "text"))
+                }
+                i += 1
+            }
+            svec_free(move items)
+            if mb.len > 0 { msg = db_take_str(move mb) } else { db_free(move mb) }
+        }
+        // Return encoded error marker
+        mut edb := db_new(str_len(msg) + 16)
+        db_push_str(mut edb, "__ISERR__:")
+        db_push_str(mut edb, msg)
+        return ok(db_take_str(move edb))
+    }
+
+    sc := jx_obj_get_raw(res_json, "structuredContent")
+    if str_len(sc) > 0 and not str_eq(sc, "null") {
+        return ok(sc)
+    }
+
+    c_arr := jx_obj_get_raw(res_json, "content")
+    if str_len(c_arr) < 2 or str_byte(c_arr, 0) != 91 {
+        return ok(res_json)
+    }
+    mut items := jx_arr_items(c_arr)
+    ic := svec_len(items)
+    if ic == 0 {
+        svec_free(move items)
+        return ok(res_json)
+    }
+    if ic == 1 {
+        it := svec_get(items, 0)
+        if str_eq(jx_obj_get_str(it, "type"), "text") {
+            txt := jx_obj_get_str(it, "text")
+            svec_free(move items)
+            p0 := jx_skip_ws(txt, 0)
+            if p0 < str_len(txt) and (str_byte(txt, p0) == 123 or str_byte(txt, p0) == 91) {
+                end_p := jx_span_end(txt, p0)
+                if jx_skip_ws(txt, end_p) == str_len(txt) {
+                    return ok(str_slice(txt, p0, end_p))
+                }
+            }
+            mut jdb := db_new(str_len(txt) + 16)
+            db_push_byte(mut jdb, 34)
+            jx_push_escaped(mut jdb, txt)
+            db_push_byte(mut jdb, 34)
+            return ok(db_take_str(move jdb))
+        }
+    }
+
+    mut all_text := true
+    mut joined := db_new(1024)
+    mut i := 0
+    while i < ic {
+        it := svec_get(items, i)
+        if not str_eq(jx_obj_get_str(it, "type"), "text") { all_text = false; break }
+        if i > 0 { db_push_byte(mut joined, 10) }
+        db_push_str(mut joined, jx_obj_get_str(it, "text"))
+        i += 1
+    }
+    svec_free(move items)
+    if all_text {
+        s := db_take_str(move joined)
+        mut jdb := db_new(str_len(s) + 16)
+        db_push_byte(mut jdb, 34)
+        jx_push_escaped(mut jdb, s)
+        db_push_byte(mut jdb, 34)
+        return ok(db_take_str(move jdb))
+    }
+    db_free(move joined)
+    return ok(c_arr)
+}
+
+@shield
+fn hb_call_tool_raw(mut hub: HbHub, server: str, tool: str, args_json: str, timeout_s: i64) -> str ! i64 {
+    idx := _hb_find_server(hub, server)
+    if idx < 0 { return err(-40) }
+    tarr := _hb_tools_for_idx(mut hub, idx, false) or "[]"
+    mut real_tool := tool
+    mut items := jx_arr_items(tarr)
+    ic := svec_len(items)
+    mut exact := false
+    mut i := 0
+    while i < ic {
+        if str_eq(jx_obj_get_str(svec_get(items, i), "name"), tool) { exact = true; break }
+        i += 1
+    }
+    if not exact {
+        nt := hb_norm_name(tool)
+        i = 0
+        while i < ic {
+            tn := jx_obj_get_str(svec_get(items, i), "name")
+            if str_eq(hb_norm_name(tn), nt) { real_tool = tn; break }
+            i += 1
+        }
+    }
+    svec_free(move items)
+
+    if not _hb_ensure_connected(mut hub, idx) { return err(-41) }
+    mut pdb := db_new(str_len(real_tool) + str_len(args_json) + 64)
+    db_push_byte(mut pdb, 123)
+    jx_kv_str(mut pdb, "name", real_tool)
+    jx_kv_raw(mut pdb, "arguments", if str_len(args_json) > 0 { args_json } else { "{}" })
+    db_push_byte(mut pdb, 125)
+    params := db_take_str(move pdb)
+
+    mut res := _hb_rpc(mut hub, idx, "tools/call", params, timeout_s) or ""
+    if str_len(res) == 0 and not _hb_idx_is_alive(hub, idx) {
+        if _hb_ensure_connected(mut hub, idx) {
+            res = _hb_rpc(mut hub, idx, "tools/call", params, timeout_s) or ""
+        }
+    }
+    if str_len(res) == 0 { return err(-43) }
+    if str_len(res) >= 8 and str_eq(str_slice(res, 0, 8), "__ERR__:") {
+        return ok(f"__ISERR__:{str_slice(res, 8, str_len(res))}")
+    }
+    if ibuf_get(hub.srv_cached, idx) == 1 {
+        // Refresh cache if live tools exist
+        _ := _hb_fetch_all_tools(mut hub, idx) or ""
+    }
+    return _hb_unwrap_to_json_field(res)
+}
+
+// --- Keep-Alive Bridge State & Dispatcher ---
+
+struct HbBridge {
+    ln: TcpListener
+    port: i64
+    token: str
+    client_fds: IntBuf
+    rb_ptrs: IntBuf
+    rb_lens: IntBuf
+    rb_caps: IntBuf
+}
+
+@shield
+fn _hb_gen_token() -> str {
+    b := os_csprng_bytes(32) or buf_new(0)
+    if buf_len(b) == 32 {
+        out := _osa_hex_encode_bytes(b)
+        buf_free(move b)
+        return out
+    }
+    buf_free(move b)
+    mut db := db_new(64)
+    mut i := 0
+    while i < 8 {
+        db_push_i64(mut db, (clock_ns() ^ cpu_rdtsc()) & 0x7FFFFFFF)
+        i += 1
+    }
+    return db_take_str(move db)
+}
+
+@shield
+fn hb_bridge_start(api: PxApi) -> HbBridge ! i64 {
+    ln := tcp_listen("127.0.0.1", 0) or return err(-50)
+    port := px_getsock_port(api, ln.fd)
+    px_set_nonblocking(api, ln.fd, true)
+    return ok(HbBridge(
+        ln = ln,
+        port = port,
+        token = _hb_gen_token(),
+        client_fds = ibuf_new(32),
+        rb_ptrs = ibuf_new(32),
+        rb_lens = ibuf_new(32),
+        rb_caps = ibuf_new(32)
+    ))
+}
+
+fn hb_bridge_stop(mut br: HbBridge) {
+    cnt := ibuf_len(br.client_fds)
+    mut i := 0
+    while i < cnt {
+        fd := ibuf_get(br.client_fds, i)
+        if fd >= 0 { _ := ffi_call1(br.ln.api.fn_close, fd) }
+        p := ibuf_get(br.rb_ptrs, i)
+        if p != 0 { ffi_free(p) }
+        i += 1
+    }
+    tcp_listener_close(br.ln)
+    buf_free(move br.client_fds)
+    buf_free(move br.rb_ptrs)
+    buf_free(move br.rb_lens)
+    buf_free(move br.rb_caps)
+}
+
+fn _hb_bridge_drop_client(mut br: HbBridge, ci: i64) {
+    fd := ibuf_get(br.client_fds, ci)
+    if fd >= 0 { _ := ffi_call1(br.ln.api.fn_close, fd) }
+    p := ibuf_get(br.rb_ptrs, ci)
+    if p != 0 { ffi_free(p) }
+    last := ibuf_len(br.client_fds) - 1
+    if ci < last {
+        ibuf_set(br.client_fds, ci, ibuf_get(br.client_fds, last))
+        ibuf_set(br.rb_ptrs, ci, ibuf_get(br.rb_ptrs, last))
+        ibuf_set(br.rb_lens, ci, ibuf_get(br.rb_lens, last))
+        ibuf_set(br.rb_caps, ci, ibuf_get(br.rb_caps, last))
+    }
+    ibuf_truncate(br.client_fds, last)
+    ibuf_truncate(br.rb_ptrs, last)
+    ibuf_truncate(br.rb_lens, last)
+    ibuf_truncate(br.rb_caps, last)
+}
+
+fn _hb_bridge_send_line(br: HbBridge, fd: i64, line: str) -> bool {
+    s := TcpStream(fd = fd, api = br.ln.api)
+    mut db := db_new(str_len(line) + 4)
+    db_push_str(mut db, line)
+    db_push_byte(mut db, 10)
+    r := tcp_send_str(s, db_take_str(move db)) or -1
+    return r >= 0
+}
+
+@shield
+fn _hb_bridge_dispatch(mut hub: HbHub, token: str, req_line: str) -> str {
+    tok := jx_obj_get_str(req_line, "token")
+    if not ct_eq_str(tok, token) {
+        return "{\"ok\":false,\"error\":\"Unauthorized\"}"
+    }
+    op := jx_obj_get_str(req_line, "op")
+    p := jx_obj_get_raw(req_line, "params")
+    mut db := db_new(1024)
+    if str_eq(op, "servers") {
+        db_push_str(mut db, "{\"ok\":true,\"result\":")
+        db_push_str(mut db, hb_servers_json(hub))
+        db_push_byte(mut db, 125)
+    } else if str_eq(op, "reload") {
+        hb_reload(mut hub)
+        db_push_str(mut db, "{\"ok\":true,\"result\":[")
+        cnt := svec_len(hub.srv_names)
+        mut i := 0
+        while i < cnt {
+            jx_sep(mut db)
+            db_push_byte(mut db, 34)
+            jx_push_escaped(mut db, svec_get(hub.srv_names, i))
+            db_push_byte(mut db, 34)
+            i += 1
+        }
+        db_push_str(mut db, "]}")
+    } else if str_eq(op, "list_tools") {
+        srv := jx_obj_get_str(p, "server")
+        ref := jx_obj_get_bool(p, "refresh", false)
+        res := hb_list_tools_json(mut hub, srv, ref) or ""
+        if str_len(res) == 0 {
+            db_push_str(mut db, "{\"ok\":false,\"error\":")
+            db_push_byte(mut db, 34)
+            jx_push_escaped(mut db, f"Failed listing tools for '{srv}'")
+            db_push_str(mut db, "\"}")
+        } else {
+            db_push_str(mut db, "{\"ok\":true,\"result\":")
+            db_push_str(mut db, res)
+            db_push_byte(mut db, 125)
+        }
+    } else if str_eq(op, "search") {
+        q := jx_obj_get_str(p, "query")
+        srv := jx_obj_get_str(p, "server")
+        lim := jx_obj_get_i64(p, "limit", 20)
+        res := hb_search_json(mut hub, q, srv, lim)
+        db_push_str(mut db, "{\"ok\":true,\"result\":")
+        db_push_str(mut db, res)
+        db_push_byte(mut db, 125)
+    } else if str_eq(op, "describe") {
+        tgt := jx_obj_get_str(p, "target")
+        tl := jx_obj_get_str(p, "tool")
+        res := hb_describe_str(mut hub, tgt, tl) or ""
+        if str_len(res) == 0 {
+            db_push_str(mut db, "{\"ok\":false,\"error\":")
+            db_push_byte(mut db, 34)
+            jx_push_escaped(mut db, f"Tool '{tgt}' not found")
+            db_push_str(mut db, "\"}")
+        } else {
+            db_push_str(mut db, "{\"ok\":true,\"result\":\"")
+            jx_push_escaped(mut db, res)
+            db_push_str(mut db, "\"}")
+        }
+    } else if str_eq(op, "call") {
+        srv := jx_obj_get_str(p, "server")
+        tl := jx_obj_get_str(p, "tool")
+        args_j := jx_obj_get_raw(p, "arguments")
+        to_s := jx_obj_get_i64(p, "timeout", 120)
+        res := hb_call_tool_raw(mut hub, srv, tl, args_j, to_s) or "__ERR_CALL__"
+        if str_eq(res, "__ERR_CALL__") {
+            db_push_str(mut db, "{\"ok\":false,\"error\":")
+            db_push_byte(mut db, 34)
+            jx_push_escaped(mut db, f"Upstream MCP call failed: {srv}/{tl}")
+            db_push_str(mut db, "\"}")
+        } else if str_len(res) >= 10 and str_eq(str_slice(res, 0, 10), "__ISERR__:") {
+            db_push_str(mut db, "{\"ok\":false,\"error\":\"")
+            jx_push_escaped(mut db, str_slice(res, 10, str_len(res)))
+            db_push_str(mut db, "\"}")
+        } else {
+            db_push_str(mut db, "{\"ok\":true,\"result\":")
+            db_push_str(mut db, res)
+            db_push_byte(mut db, 125)
+        }
+    } else {
+        db_push_str(mut db, "{\"ok\":false,\"error\":\"Unknown bridge op\"}")
+    }
+    return db_take_str(move db)
+}
+
+fn hb_bridge_step(mut hub: HbHub, mut br: HbBridge, timeout_ms: i64) {
+    rfds := ibuf_new(64)
+    n_ready := px_select_read(hub.api, br.ln.fd, br.client_fds, timeout_ms, rfds)
+    if n_ready <= 0 {
+        buf_free(move rfds)
+        return
+    }
+    mut ri := 0
+    while ri < n_ready {
+        rfd := ibuf_get(rfds, ri)
+        if rfd == br.ln.fd {
+            // Drain pending accepts
+            while true {
+                cs := tcp_accept(br.ln) or TcpStream(fd = -1, api = br.ln.api)
+                if cs.fd < 0 { break }
+                _ := tcp_set_nodelay(cs, true)
+                px_set_nonblocking(hub.api, cs.fd, false)
+                ibuf_push(br.client_fds, cs.fd)
+                ibuf_push(br.rb_ptrs, 0)
+                ibuf_push(br.rb_lens, 0)
+                ibuf_push(br.rb_caps, 0)
+            }
+        } else {
+            // Find client index
+            mut ci := -1
+            mut k := 0
+            ccnt := ibuf_len(br.client_fds)
+            while k < ccnt {
+                if ibuf_get(br.client_fds, k) == rfd { ci = k; break }
+                k += 1
+            }
+            if ci >= 0 {
+                chunk := ffi_alloc(65536)
+                rc := ffi_sext32(ffi_call4(br.ln.api.fn_recv, rfd, chunk, 65536, 0))
+                if rc <= 0 {
+                    ffi_free(chunk)
+                    _hb_bridge_drop_client(mut br, ci)
+                } else {
+                    mut rb := DynBuf(
+                        ptr = ibuf_get(br.rb_ptrs, ci),
+                        len = ibuf_get(br.rb_lens, ci),
+                        cap = ibuf_get(br.rb_caps, ci)
+                    )
+                    if rb.ptr == 0 { rb = db_new(4096) }
+                    db_push_raw(mut rb, chunk, rc)
+                    ffi_free(chunk)
+                    // Process all complete '\n' lines in rb
+                    mut dropped := false
+                    while true {
+                        mut nl := -1
+                        mut j := 0
+                        while j < rb.len {
+                            unsafe {
+                                if ptr_read_u8(rb.ptr, j) == 10 { nl = j; break }
+                            }
+                            j += 1
+                        }
+                        if nl < 0 { break }
+                        mut line_s := ""
+                        if nl > 0 {
+                            mut clean := nl
+                            unsafe {
+                                if ptr_read_u8(rb.ptr, clean - 1) == 13 { clean -= 1 }
+                            }
+                            if clean > 0 {
+                                mut ldb := db_new(clean + 4)
+                                db_push_raw(mut ldb, rb.ptr, clean)
+                                line_s = db_take_str(move ldb)
+                            }
+                        }
+                        db_consume_prefix(mut rb, nl + 1)
+                        if str_len(line_s) > 0 {
+                            resp_line := _hb_bridge_dispatch(mut hub, br.token, line_s)
+                            if not _hb_bridge_send_line(br, rfd, resp_line) {
+                                dropped = true
+                                break
+                            }
+                        }
+                    }
+                    ibuf_set(br.rb_ptrs, ci, rb.ptr)
+                    ibuf_set(br.rb_lens, ci, rb.len)
+                    ibuf_set(br.rb_caps, ci, rb.cap)
+                    if dropped { _hb_bridge_drop_client(mut br, ci) }
+                }
+            }
+        }
+        ri += 1
+    }
+    buf_free(move rfds)
+}
+
+@test
+fn test_hub_signatures_and_json() {
+    tj := "{\"name\":\"add_numbers\",\"description\":\"Add two ints\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\",\"default\":0}},\"required\":[\"a\"]}}"
+    sig := hb_format_signature(tj)
+    assert(str_eq(sig, "add_numbers(a: int, b: int = 0)"))
+    desc := hb_format_description("mock-srv", tj)
+    assert(str_find(desc, "mock-srv.add_numbers(a: int, b: int = 0)", 0) >= 0)
+    assert(str_find(desc, "Example: mcp.mock_srv.add_numbers(...)", 0) >= 0)
+}

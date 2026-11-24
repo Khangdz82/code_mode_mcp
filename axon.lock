@@ -1,0 +1,6 @@
+# Generated automatically by Axon Package Manager (axpm v1.1.1)
+lock-version = 1
+package = "code-mode-antigravity"
+version = "3.0.0"
+entry = "src_ax\main.ax"
+content-fnv64 = "62df9a01ca9aeff1"

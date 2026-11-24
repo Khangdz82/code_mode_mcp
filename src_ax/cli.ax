@@ -1,0 +1,391 @@
+// Native Pure-Axon Universal MCP Installer & Cloudflare MCP Wrapper (`src_ax/cli.ax`).
+// Supports Antigravity, Claude Code, Cursor, Windsurf, and generic MCP clients.
+
+use std::ffi
+use std::os
+use std::str
+use std::ds
+use std::fs
+use std::path
+use src_ax::jsonx
+use src_ax::proc
+use src_ax::hub
+
+fn _cl_home(api: PxApi) -> str {
+    h1 := px_env_get(api, "USERPROFILE")
+    if str_len(h1) > 0 { return h1 }
+    return px_env_get(api, "HOME")
+}
+
+fn _cl_build_entry_json(self_exe: str, with_eager: bool) -> str {
+    mut db := db_new(512)
+    db_push_byte(mut db, 123)
+    jx_kv_str(mut db, "command", self_exe)
+    jx_kv_raw(mut db, "args", "[]")
+    if with_eager {
+        jx_kv_raw(mut db, "tools", "{\"py_exec\":{\"eager\":true}}")
+    }
+    db_push_byte(mut db, 125)
+    return db_take_str(move db)
+}
+
+fn _cl_pretty_snippet(self_exe: str, with_eager: bool) -> str {
+    mut db := db_new(512)
+    db_push_str(mut db, "{\n  \"mcpServers\": {\n    \"code-mode\": {\n      \"command\": \"")
+    jx_push_escaped(mut db, self_exe)
+    if with_eager {
+        db_push_str(mut db, "\",\n      \"args\": [],\n      \"tools\": {\n        \"py_exec\": {\n          \"eager\": true\n        }\n      }\n    }\n  }\n}")
+    } else {
+        db_push_str(mut db, "\",\n      \"args\": []\n    }\n  }\n}")
+    }
+    return db_take_str(move db)
+}
+
+@shield
+fn _cl_backup_and_write(api: PxApi, path: str, content: str, label: str) -> bool {
+    if fs_is_file(path) {
+        ts := px_local_timestamp(api)
+        backup := f"{path}.bak-{ts}"
+        _ := fs_copy(path, backup)
+        println(f"Backed up {label}: {backup}")
+    } else {
+        _ := fs_mkdir_all(px_dirname(path))
+    }
+    ok_w := fs_atomic_write(path, content)
+    if ok_w {
+        println(f"Updated {label}: {path}")
+    } else {
+        println(f"Failed writing {label}: {path}")
+    }
+    return ok_w
+}
+
+fn _cl_install_plugin(api: PxApi, base_dir: str) {
+    plugin_src := path_join(base_dir, "plugin")
+    if not fs_is_dir(plugin_src) {
+        println(f"Plugin folder not found, skipping: {plugin_src}")
+        return
+    }
+    cfg_root := path_join(path_join(_cl_home(api), ".gemini"), "config")
+    plugin_dir := path_join(path_join(cfg_root, "plugins"), "code-mode")
+    backup_dir := path_join(cfg_root, "backups")
+    if fs_is_dir(plugin_dir) {
+        ts := px_local_timestamp(api)
+        b_dir := path_join(backup_dir, f"code-mode.bak-{ts}")
+        px_copy_dir_recursive(plugin_dir, b_dir)
+        println(f"Backed up plugin: {b_dir}")
+    }
+    px_copy_dir_recursive(plugin_src, plugin_dir)
+    println(f"Installed plugin: {plugin_dir}")
+}
+
+fn _cl_antigravity_candidates(api: PxApi) -> StrVec {
+    home := _cl_home(api)
+    appdata := px_env_get(api, "APPDATA")
+    mut out := svec_new(8, 1024)
+    svec_push(mut out, path_join(path_join(path_join(home, ".gemini"), "config"), "mcp_config.json"))
+    svec_push(mut out, path_join(path_join(path_join(home, ".gemini"), "antigravity"), "mcp_config.json"))
+    svec_push(mut out, path_join(path_join(home, ".antigravity"), "mcp.json"))
+    if str_len(appdata) > 0 {
+        svec_push(mut out, path_join(path_join(path_join(appdata, "Antigravity"), "User"), "mcp.json"))
+        svec_push(mut out, path_join(path_join(path_join(appdata, "Antigravity IDE"), "User"), "mcp.json"))
+    }
+    return out
+}
+
+fn _cl_rebuild_mcp_file(raw_doc: str, servers_obj_raw: str) -> str {
+    mut db := db_new(str_len(raw_doc) + str_len(servers_obj_raw) + 128)
+    db_push_byte(mut db, 123)
+    if str_len(raw_doc) >= 2 and str_byte(raw_doc, 0) == 123 {
+        mut keys := jx_obj_keys(raw_doc)
+        kc := svec_len(keys)
+        mut i := 0
+        while i < kc {
+            k := "" + svec_get(keys, i)
+            if not str_eq(k, "mcpServers") {
+                jx_kv_raw(mut db, k, jx_obj_get_raw(raw_doc, k))
+            }
+            i += 1
+        }
+        svec_free(move keys)
+    }
+    jx_kv_raw(mut db, "mcpServers", servers_obj_raw)
+    db_push_byte(mut db, 125)
+    return db_take_str(move db)
+}
+
+fn _cl_is_antigravity_path(p: str) -> bool {
+    lp := _hb_lower_ascii(p)
+    return str_find(lp, ".gemini", 0) >= 0 or str_find(lp, "antigravity", 0) >= 0
+}
+
+@shield
+fn cl_run_cli(api: PxApi, self_exe: str, base_dir: str) -> i32 {
+    argc := args_count()
+    mut write_mode := false
+    mut wrap_mcp := false
+    mut unwrap_mcp := false
+    mut no_plugin := false
+    mut show_help := false
+    mut print_json := false
+    mut tgt_claude := false
+    mut tgt_cursor := false
+    mut tgt_windsurf := false
+    mut tgt_all := false
+
+    mut ai := 1
+    while ai < argc {
+        a := args_get(ai)
+        if str_eq(a, "--write") { write_mode = true }
+        else if str_eq(a, "--wrap-mcp") { wrap_mcp = true }
+        else if str_eq(a, "--unwrap-mcp") { unwrap_mcp = true }
+        else if str_eq(a, "--no-plugin") { no_plugin = true }
+        else if str_eq(a, "--print-json") { print_json = true }
+        else if str_eq(a, "--claude") { tgt_claude = true; write_mode = true }
+        else if str_eq(a, "--cursor") { tgt_cursor = true; write_mode = true }
+        else if str_eq(a, "--windsurf") { tgt_windsurf = true; write_mode = true }
+        else if str_eq(a, "--all") { tgt_all = true; write_mode = true }
+        else if str_eq(a, "--help") or str_eq(a, "-h") { show_help = true }
+        ai += 1
+    }
+
+    if print_json {
+        println(_cl_pretty_snippet(self_exe, false))
+        return 0
+    }
+
+    if show_help {
+        println("Code Mode Antigravity v3.0.0 (Pure Axon @shield MCP Host)")
+        println("Usage:")
+        println("  code-mode.exe                    Start MCP stdio JSON-RPC 2.0 server")
+        println("  code-mode.exe --preview          Dry-run preview (MCP snippet, configs, upstreams)")
+        println("  code-mode.exe --print-json       Print generic MCP JSON snippet for any client")
+        println("  code-mode.exe --write            Install into Antigravity + plugin rules")
+        println("  code-mode.exe --claude           Install into Claude Code (~/.claude.json)")
+        println("  code-mode.exe --cursor           Install into Cursor (~/.cursor/mcp.json)")
+        println("  code-mode.exe --windsurf         Install into Windsurf (~/.codeium/windsurf/mcp_config.json)")
+        println("  code-mode.exe --all              Install into all detected agents (Antigravity/Claude/Cursor/Windsurf)")
+        println("  code-mode.exe --write --wrap-mcp Route sibling MCP servers exclusively through code-mode")
+        println("  code-mode.exe --unwrap-mcp       Restore wrapped MCP servers back into MCP config")
+        println("  code-mode.exe --no-plugin        Skip installing Antigravity plugin rules")
+        return 0
+    }
+
+    if wrap_mcp and unwrap_mcp {
+        println("Cannot pass both --wrap-mcp and --unwrap-mcp.")
+        return 1
+    }
+
+    home := _cl_home(api)
+    claude_cfg := path_join(home, ".claude.json")
+    cursor_cfg := path_join(path_join(home, ".cursor"), "mcp.json")
+    windsurf_cfg := path_join(path_join(path_join(home, ".codeium"), "windsurf"), "mcp_config.json")
+
+    worker_py := path_join(base_dir, "worker.py")
+    plugin_src := path_join(base_dir, "plugin")
+    dll_path := path_join(path_join(base_dir, "core_ax"), "code_mode_core.dll")
+    println(f"Exe    : {self_exe}")
+    println(f"Worker : {worker_py} (exists={fs_is_file(worker_py)})")
+    println(f"AxCore : {dll_path} (exists={fs_is_file(dll_path)})")
+    println(f"Plugin : {plugin_src} (exists={fs_is_dir(plugin_src)})")
+    println("")
+    println(_cl_pretty_snippet(self_exe, true))
+    println("")
+
+    mut ag_cands := _cl_antigravity_candidates(api)
+    mut ag_found := svec_new(8, 512)
+    cc := svec_len(ag_cands)
+    mut ci := 0
+    while ci < cc {
+        p := "" + svec_get(ag_cands, ci)
+        if fs_is_file(p) { svec_push(mut ag_found, p) }
+        ci += 1
+    }
+    default_ag_cfg := "" + svec_get(ag_cands, 0)
+    svec_free(move ag_cands)
+
+    mut hub := hb_new(api, self_exe, path_join(base_dir, "server.py"))
+    hb_reload(mut hub)
+
+    if not write_mode and not wrap_mcp and not unwrap_mcp {
+        println("Detected agent MCP config file(s):")
+        mut any_found := false
+        mut fi := 0
+        while fi < svec_len(ag_found) {
+            println(f" - [Antigravity] {svec_get(ag_found, fi)}")
+            any_found = true
+            fi += 1
+        }
+        if fs_is_file(claude_cfg) { println(f" - [Claude Code] {claude_cfg}"); any_found = true }
+        if fs_is_file(cursor_cfg) { println(f" - [Cursor]      {cursor_cfg}"); any_found = true }
+        if fs_is_file(windsurf_cfg) { println(f" - [Windsurf]    {windsurf_cfg}"); any_found = true }
+        if not any_found {
+            println(" - (none yet; pass --write, --claude, --cursor, --windsurf, or --all)")
+        }
+        if svec_len(hub.srv_names) > 0 {
+            println("Detected upstream MCP server(s) available via `mcp.*`:")
+            mut si := 0
+            while si < svec_len(hub.srv_names) {
+                println(f" - {svec_get(hub.srv_names, si)}")
+                si += 1
+            }
+            println("Tip: pass --write --wrap-mcp to route them exclusively through code-mode (zero schema bloat).")
+        }
+        println("Flags: --write | --claude | --cursor | --windsurf | --all | --print-json | --wrap-mcp")
+        svec_free(move ag_found)
+        hb_free(move hub)
+        return 0
+    }
+    hb_free(move hub)
+
+    mut targets := svec_new(12, 1024)
+    explicit_other := tgt_claude or tgt_cursor or tgt_windsurf
+    if tgt_all or not explicit_other {
+        if svec_len(ag_found) > 0 {
+            mut i := 0
+            while i < svec_len(ag_found) {
+                svec_push(mut targets, "" + svec_get(ag_found, i))
+                i += 1
+            }
+        } else if not explicit_other {
+            svec_push(mut targets, default_ag_cfg)
+        }
+    }
+    if tgt_claude or (tgt_all and fs_is_file(claude_cfg)) {
+        if not svec_contains(targets, claude_cfg) { svec_push(mut targets, claude_cfg) }
+    }
+    if tgt_cursor or (tgt_all and fs_is_file(cursor_cfg)) {
+        if not svec_contains(targets, cursor_cfg) { svec_push(mut targets, cursor_cfg) }
+    }
+    if tgt_windsurf or (tgt_all and fs_is_file(windsurf_cfg)) {
+        if not svec_contains(targets, windsurf_cfg) { svec_push(mut targets, windsurf_cfg) }
+    }
+    svec_free(move ag_found)
+
+    upstreams_path := hb_default_upstreams_path(api)
+    if unwrap_mcp {
+        up_raw := fs_read_text(upstreams_path) or ""
+        wrapped := jx_obj_get_raw(up_raw, "mcpServers")
+        if str_len(wrapped) < 2 or str_byte(wrapped, 0) != 123 {
+            println(f"No wrapped upstream servers found in {upstreams_path}")
+            svec_free(move targets)
+            return 0
+        }
+        mut wkeys := jx_obj_keys(wrapped)
+        mut ti := 0
+        while ti < svec_len(targets) {
+            tpath := "" + svec_get(targets, ti)
+            raw_doc := fs_read_text(tpath) or "{}"
+            cur_srvs := jx_obj_get_raw(raw_doc, "mcpServers")
+            mut ndb := db_new(str_len(raw_doc) + str_len(wrapped) + 64)
+            db_push_byte(mut ndb, 123)
+            if str_len(cur_srvs) >= 2 and str_byte(cur_srvs, 0) == 123 {
+                mut ckeys := jx_obj_keys(cur_srvs)
+                mut cki := 0
+                while cki < svec_len(ckeys) {
+                    ck := "" + svec_get(ckeys, cki)
+                    jx_kv_raw(mut ndb, ck, jx_obj_get_raw(cur_srvs, ck))
+                    cki += 1
+                }
+                svec_free(move ckeys)
+            }
+            mut wki := 0
+            while wki < svec_len(wkeys) {
+                wk := "" + svec_get(wkeys, wki)
+                if str_len(jx_obj_get_raw(cur_srvs, wk)) == 0 {
+                    jx_kv_raw(mut ndb, wk, jx_obj_get_raw(wrapped, wk))
+                }
+                wki += 1
+            }
+            db_push_byte(mut ndb, 125)
+            new_doc := _cl_rebuild_mcp_file(raw_doc, db_take_str(move ndb))
+            _ := _cl_backup_and_write(api, tpath, new_doc, "MCP config")
+            ti += 1
+        }
+        svec_free(move wkeys)
+        svec_free(move targets)
+        println("Unwrapped upstream MCP servers back into MCP config.")
+        return 0
+    }
+
+    ag_entry_json := _cl_build_entry_json(self_exe, true)
+    std_entry_json := _cl_build_entry_json(self_exe, false)
+    mut wrapped_names := svec_new(8, 256)
+    mut wrapped_cfgs := svec_new(8, 2048)
+    mut touched_ag := false
+
+    mut ti := 0
+    while ti < svec_len(targets) {
+        tpath := "" + svec_get(targets, ti)
+        is_ag := _cl_is_antigravity_path(tpath)
+        if is_ag { touched_ag = true }
+        raw_doc := fs_read_text(tpath) or "{}"
+        cur_srvs := jx_obj_get_raw(raw_doc, "mcpServers")
+        mut ndb := db_new(str_len(raw_doc) + 512)
+        db_push_byte(mut ndb, 123)
+        if str_len(cur_srvs) >= 2 and str_byte(cur_srvs, 0) == 123 {
+            mut ckeys := jx_obj_keys(cur_srvs)
+            mut cki := 0
+            while cki < svec_len(ckeys) {
+                ck := "" + svec_get(ckeys, cki)
+                if not str_eq(ck, "code-mode") {
+                    cv := jx_obj_get_raw(cur_srvs, ck)
+                    if wrap_mcp {
+                        if not svec_contains(wrapped_names, ck) {
+                            svec_push(mut wrapped_names, ck)
+                            svec_push(mut wrapped_cfgs, cv)
+                        }
+                    } else {
+                        jx_kv_raw(mut ndb, ck, cv)
+                    }
+                }
+                cki += 1
+            }
+            svec_free(move ckeys)
+        }
+        jx_kv_raw(mut ndb, "code-mode", if is_ag { ag_entry_json } else { std_entry_json })
+        db_push_byte(mut ndb, 125)
+        new_doc := _cl_rebuild_mcp_file(raw_doc, db_take_str(move ndb))
+        _ := _cl_backup_and_write(api, tpath, new_doc, "MCP config")
+        ti += 1
+    }
+    svec_free(move targets)
+
+    if wrap_mcp and svec_len(wrapped_names) > 0 {
+        ex_raw := fs_read_text(upstreams_path) or "{}"
+        ex_srvs := jx_obj_get_raw(ex_raw, "mcpServers")
+        mut udb := db_new(str_len(ex_raw) + 2048)
+        db_push_byte(mut udb, 123)
+        if str_len(ex_srvs) >= 2 and str_byte(ex_srvs, 0) == 123 {
+            mut ekeys := jx_obj_keys(ex_srvs)
+            mut ei := 0
+            while ei < svec_len(ekeys) {
+                ek := "" + svec_get(ekeys, ei)
+                if not svec_contains(wrapped_names, ek) {
+                    jx_kv_raw(mut udb, ek, jx_obj_get_raw(ex_srvs, ek))
+                }
+                ei += 1
+            }
+            svec_free(move ekeys)
+        }
+        mut wi := 0
+        while wi < svec_len(wrapped_names) {
+            jx_kv_raw(mut udb, svec_get(wrapped_names, wi), svec_get(wrapped_cfgs, wi))
+            wi += 1
+        }
+        db_push_byte(mut udb, 125)
+        new_up := _cl_rebuild_mcp_file(ex_raw, db_take_str(move udb))
+        _ := _cl_backup_and_write(api, upstreams_path, new_up, "upstreams config")
+        joined_w := svec_join(wrapped_names, ", ")
+        println(f"Wrapped MCP servers: {joined_w}")
+    }
+    svec_free(move wrapped_names)
+    svec_free(move wrapped_cfgs)
+
+    if touched_ag and not no_plugin {
+        _cl_install_plugin(api, base_dir)
+    }
+
+    println("\nDone. Restart your AI agent to load Code Mode.")
+    return 0
+}

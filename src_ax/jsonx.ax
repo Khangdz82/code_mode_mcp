@@ -1,0 +1,537 @@
+// Growable dynamic byte buffer (`DynBuf`) and full JSON scanner/serializer for Code Mode (`src_ax/jsonx.ax`).
+
+use std::os
+use std::str
+use std::ds
+
+struct DynBuf {
+    ptr: i64
+    len: i64
+    cap: i64
+}
+
+fn db_new(init_cap: i64 = 1024) -> DynBuf {
+    c := if init_cap < 64 { 64 } else { init_cap }
+    unsafe {
+        p := mem_alloc_aligned(c + 16)
+        return DynBuf(ptr = p, len = 0, cap = c)
+    }
+}
+
+fn db_free(move db: DynBuf) {
+    if db.ptr != 0 {
+        unsafe { mem_free_aligned(db.ptr) }
+    }
+}
+
+fn db_clear(mut db: DynBuf) {
+    db.len = 0
+}
+
+fn db_reserve(mut db: DynBuf, extra: i64) {
+    if extra <= 0 or db.len + extra <= db.cap { return }
+    mut ncap := if db.cap < 64 { 64 } else { db.cap * 2 }
+    while ncap < db.len + extra + 256 {
+        ncap = ncap * 2
+    }
+    unsafe {
+        np := mem_alloc_aligned(ncap + 16)
+        if np != 0 and db.ptr != 0 and db.len > 0 {
+            mem_copy(np, db.ptr, db.len)
+        }
+        if db.ptr != 0 { mem_free_aligned(db.ptr) }
+        db.ptr = np
+        db.cap = ncap
+    }
+}
+
+fn db_push_byte(mut db: DynBuf, b: i64) {
+    db_reserve(mut db, 1)
+    unsafe { ptr_write_u8(db.ptr, db.len, b & 255) }
+    db.len = db.len + 1
+}
+
+fn db_push_raw(mut db: DynBuf, src_ptr: i64, n: i64) {
+    if n <= 0 or src_ptr == 0 { return }
+    db_reserve(mut db, n)
+    unsafe { mem_copy(db.ptr + db.len, src_ptr, n) }
+    db.len = db.len + n
+}
+
+fn db_push_str(mut db: DynBuf, s: str) {
+    n := str_len(s)
+    if n <= 0 { return }
+    db_reserve(mut db, n)
+    unsafe {
+        sp := s as i64
+        mem_copy(db.ptr + db.len, sp, n)
+    }
+    db.len = db.len + n
+}
+
+fn db_push_i64(mut db: DynBuf, val: i64) {
+    if val == 0 {
+        db_push_byte(mut db, 48)
+        return
+    }
+    if val == (1 << 63) {
+        db_push_str(mut db, "-9223372036854775808")
+        return
+    }
+    mut v := val
+    if v < 0 {
+        db_push_byte(mut db, 45)
+        v = 0 - v
+    }
+    db_reserve(mut db, 24)
+    unsafe {
+        base := db.ptr + db.len
+        mut k := 0
+        while v > 0 {
+            ptr_write_u8(base, k, 48 + (v % 10))
+            v = v / 10
+            k += 1
+        }
+        mut l := 0
+        mut r := k - 1
+        while l < r {
+            a := ptr_read_u8(base, l)
+            b := ptr_read_u8(base, r)
+            ptr_write_u8(base, l, b)
+            ptr_write_u8(base, r, a)
+            l += 1
+            r -= 1
+        }
+        db.len = db.len + k
+    }
+}
+
+fn db_to_str(db: DynBuf) -> str {
+    if db.len <= 0 or db.ptr == 0 { return "" }
+    unsafe {
+        b := buf_new(db.len + 4)
+        mut i := 0
+        while i < db.len {
+            buf_push(b, ptr_read_u8(db.ptr, i))
+            i += 1
+        }
+        return buf_to_owned_str(move b)
+    }
+}
+
+fn db_take_str(move db: DynBuf) -> str {
+    s := db_to_str(db)
+    db_free(move db)
+    return s
+}
+
+fn db_consume_prefix(mut db: DynBuf, n: i64) {
+    if n <= 0 { return }
+    if n >= db.len {
+        db.len = 0
+        return
+    }
+    rem := db.len - n
+    unsafe {
+        mem_copy(db.ptr, db.ptr + n, rem)
+    }
+    db.len = rem
+}
+
+fn jx_push_escaped(mut db: DynBuf, s: str) {
+    n := str_len(s)
+    if n <= 0 { return }
+    db_reserve(mut db, n + 16)
+    mut i := 0
+    while i < n {
+        c := str_byte(s, i)
+        if c == 34 { db_push_str(mut db, "\\\"") }
+        else if c == 92 { db_push_str(mut db, "\\\\") }
+        else if c == 8 { db_push_str(mut db, "\\b") }
+        else if c == 12 { db_push_str(mut db, "\\f") }
+        else if c == 10 { db_push_str(mut db, "\\n") }
+        else if c == 13 { db_push_str(mut db, "\\r") }
+        else if c == 9 { db_push_str(mut db, "\\t") }
+        else if c < 32 {
+            db_push_str(mut db, "\\u00")
+            hi := (c >> 4) & 15
+            lo := c & 15
+            db_push_byte(mut db, if hi < 10 { 48 + hi } else { 87 + hi })
+            db_push_byte(mut db, if lo < 10 { 48 + lo } else { 87 + lo })
+        } else {
+            db_push_byte(mut db, c)
+        }
+        i += 1
+    }
+}
+
+fn jx_sep(mut db: DynBuf) {
+    if db.len <= 0 { return }
+    unsafe {
+        last := ptr_read_u8(db.ptr, db.len - 1)
+        if last != 123 and last != 91 and last != 44 {
+            db_push_byte(mut db, 44)
+        }
+    }
+}
+
+fn jx_kv_str(mut db: DynBuf, k: str, v: str) {
+    jx_sep(mut db)
+    db_push_byte(mut db, 34)
+    jx_push_escaped(mut db, k)
+    db_push_str(mut db, "\":\"")
+    jx_push_escaped(mut db, v)
+    db_push_byte(mut db, 34)
+}
+
+fn jx_kv_raw(mut db: DynBuf, k: str, raw_json: str) {
+    jx_sep(mut db)
+    db_push_byte(mut db, 34)
+    jx_push_escaped(mut db, k)
+    db_push_str(mut db, "\":")
+    db_push_str(mut db, raw_json)
+}
+
+fn jx_kv_bool(mut db: DynBuf, k: str, v: bool) {
+    jx_sep(mut db)
+    db_push_byte(mut db, 34)
+    jx_push_escaped(mut db, k)
+    db_push_str(mut db, "\":")
+    if v { db_push_str(mut db, "true") } else { db_push_str(mut db, "false") }
+}
+
+fn jx_kv_i64(mut db: DynBuf, k: str, v: i64) {
+    jx_sep(mut db)
+    db_push_byte(mut db, 34)
+    jx_push_escaped(mut db, k)
+    db_push_str(mut db, "\":")
+    db_push_i64(mut db, v)
+}
+
+fn jx_skip_ws(doc: str, pos: i64) -> i64 {
+    n := str_len(doc)
+    mut i := if pos < 0 { 0 } else { pos }
+    while i < n {
+        b := str_byte(doc, i)
+        if b == 32 or b == 9 or b == 10 or b == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+fn jx_skip_str(doc: str, q_start: i64) -> i64 {
+    n := str_len(doc)
+    mut i := q_start + 1
+    while i < n {
+        b := str_byte(doc, i)
+        if b == 92 {
+            i += 2
+        } else if b == 34 {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    return n
+}
+
+fn jx_span_end(doc: str, start: i64) -> i64 {
+    n := str_len(doc)
+    i0 := jx_skip_ws(doc, start)
+    if i0 >= n { return n }
+    ch := str_byte(doc, i0)
+    if ch == 34 {
+        return jx_skip_str(doc, i0)
+    }
+    if ch == 123 or ch == 91 {
+        mut depth := 0
+        mut i := i0
+        while i < n {
+            b := str_byte(doc, i)
+            if b == 34 {
+                i = jx_skip_str(doc, i)
+            } else if b == 123 or b == 91 {
+                depth += 1
+                i += 1
+            } else if b == 125 or b == 93 {
+                depth -= 1
+                i += 1
+                if depth <= 0 { return i }
+            } else {
+                i += 1
+            }
+        }
+        return n
+    }
+    mut i := i0
+    while i < n {
+        b := str_byte(doc, i)
+        if b == 44 or b == 125 or b == 93 or b == 32 or b == 9 or b == 10 or b == 13 {
+            return i
+        }
+        i += 1
+    }
+    return n
+}
+
+fn _jx_hex4(s: str, pos: i64) -> i64 {
+    if pos + 4 > str_len(s) { return -1 }
+    mut v := 0
+    mut i := 0
+    while i < 4 {
+        c := str_byte(s, pos + i)
+        mut d := -1
+        if c >= 48 and c <= 57 { d = c - 48 }
+        else if c >= 97 and c <= 102 { d = c - 97 + 10 }
+        else if c >= 65 and c <= 70 { d = c - 65 + 10 }
+        if d < 0 { return -1 }
+        v = (v << 4) | d
+        i += 1
+    }
+    return v
+}
+
+fn _jx_push_utf8(mut db: DynBuf, cp: i64) {
+    if cp < 0x80 {
+        db_push_byte(mut db, cp)
+    } else if cp < 0x800 {
+        db_push_byte(mut db, 0xC0 | (cp >> 6))
+        db_push_byte(mut db, 0x80 | (cp & 0x3F))
+    } else if cp < 0x10000 {
+        db_push_byte(mut db, 0xE0 | (cp >> 12))
+        db_push_byte(mut db, 0x80 | ((cp >> 6) & 0x3F))
+        db_push_byte(mut db, 0x80 | (cp & 0x3F))
+    } else {
+        db_push_byte(mut db, 0xF0 | (cp >> 18))
+        db_push_byte(mut db, 0x80 | ((cp >> 12) & 0x3F))
+        db_push_byte(mut db, 0x80 | ((cp >> 6) & 0x3F))
+        db_push_byte(mut db, 0x80 | (cp & 0x3F))
+    }
+}
+
+// Unescape a raw JSON string literal `"..."` (or inner slice if quotes absent).
+fn jx_unquote(raw: str) -> str {
+    n := str_len(raw)
+    if n <= 0 { return "" }
+    mut s := 0
+    mut e := n
+    if n >= 2 and str_byte(raw, 0) == 34 and str_byte(raw, n - 1) == 34 {
+        s = 1
+        e = n - 1
+    }
+    mut db := db_new(e - s + 16)
+    mut i := s
+    while i < e {
+        b := str_byte(raw, i)
+        if b != 92 or i + 1 >= e {
+            db_push_byte(mut db, b)
+            i += 1
+        } else {
+            esc := str_byte(raw, i + 1)
+            if esc == 34 { db_push_byte(mut db, 34); i += 2 }
+            else if esc == 92 { db_push_byte(mut db, 92); i += 2 }
+            else if esc == 47 { db_push_byte(mut db, 47); i += 2 }
+            else if esc == 98 { db_push_byte(mut db, 8); i += 2 }
+            else if esc == 102 { db_push_byte(mut db, 12); i += 2 }
+            else if esc == 110 { db_push_byte(mut db, 10); i += 2 }
+            else if esc == 114 { db_push_byte(mut db, 13); i += 2 }
+            else if esc == 116 { db_push_byte(mut db, 9); i += 2 }
+            else if esc == 117 {
+                u1 := _jx_hex4(raw, i + 2)
+                if u1 >= 0 {
+                    if u1 >= 0xD800 and u1 <= 0xDBFF and i + 11 < e and str_byte(raw, i + 6) == 92 and str_byte(raw, i + 7) == 117 {
+                        u2 := _jx_hex4(raw, i + 8)
+                        if u2 >= 0xDC00 and u2 <= 0xDFFF {
+                            cp := 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00))
+                            _jx_push_utf8(mut db, cp)
+                            i += 12
+                            continue
+                        }
+                    }
+                    _jx_push_utf8(mut db, u1)
+                    i += 6
+                } else {
+                    db_push_byte(mut db, 117)
+                    i += 2
+                }
+            } else {
+                db_push_byte(mut db, esc)
+                i += 2
+            }
+        }
+    }
+    return db_take_str(move db)
+}
+
+// Get raw JSON value slice for top-level `key` inside a JSON object `{...}`, or `""` if missing.
+fn jx_obj_get_raw(obj: str, key: str) -> str {
+    n := str_len(obj)
+    mut i := jx_skip_ws(obj, 0)
+    if i >= n or str_byte(obj, i) != 123 { return "" }
+    i = jx_skip_ws(obj, i + 1)
+    while i < n {
+        b := str_byte(obj, i)
+        if b == 125 { return "" }
+        if b == 44 { i = jx_skip_ws(obj, i + 1); continue }
+        if b != 34 { return "" }
+        k_end := jx_skip_str(obj, i)
+        k_raw := str_slice(obj, i, k_end)
+        k_name := jx_unquote(k_raw)
+        colon := jx_skip_ws(obj, k_end)
+        if colon >= n or str_byte(obj, colon) != 58 { return "" }
+        v_start := jx_skip_ws(obj, colon + 1)
+        v_end := jx_span_end(obj, v_start)
+        if str_eq(k_name, key) {
+            return str_slice(obj, v_start, v_end)
+        }
+        i = jx_skip_ws(obj, v_end)
+    }
+    return ""
+}
+
+fn jx_obj_get_str(obj: str, key: str) -> str {
+    raw := jx_obj_get_raw(obj, key)
+    if str_len(raw) >= 2 and str_byte(raw, 0) == 34 {
+        return jx_unquote(raw)
+    }
+    return ""
+}
+
+fn jx_obj_get_bool(obj: str, key: str, default_val: bool = false) -> bool {
+    raw := jx_obj_get_raw(obj, key)
+    if str_eq(raw, "true") { return true }
+    if str_eq(raw, "false") { return false }
+    return default_val
+}
+
+fn jx_obj_get_i64(obj: str, key: str, default_val: i64 = 0) -> i64 {
+    raw := jx_obj_get_raw(obj, key)
+    if str_len(raw) == 0 { return default_val }
+    v := parse_i64(raw) or default_val
+    return v
+}
+
+// Collect all top-level keys of a JSON object `{...}`.
+fn jx_obj_keys(obj: str) -> StrVec {
+    mut out := svec_new(16, 512)
+    n := str_len(obj)
+    mut i := jx_skip_ws(obj, 0)
+    if i >= n or str_byte(obj, i) != 123 { return out }
+    i = jx_skip_ws(obj, i + 1)
+    while i < n {
+        b := str_byte(obj, i)
+        if b == 125 { break }
+        if b == 44 { i = jx_skip_ws(obj, i + 1); continue }
+        if b != 34 { break }
+        k_end := jx_skip_str(obj, i)
+        k_name := jx_unquote(str_slice(obj, i, k_end))
+        svec_push(mut out, k_name)
+        colon := jx_skip_ws(obj, k_end)
+        if colon >= n or str_byte(obj, colon) != 58 { break }
+        v_end := jx_span_end(obj, colon + 1)
+        i = jx_skip_ws(obj, v_end)
+    }
+    return out
+}
+
+// Collect all top-level raw JSON items of a JSON array `[...]`.
+fn jx_arr_items(arr: str) -> StrVec {
+    mut out := svec_new(16, 1024)
+    n := str_len(arr)
+    mut i := jx_skip_ws(arr, 0)
+    if i >= n or str_byte(arr, i) != 91 { return out }
+    i = jx_skip_ws(arr, i + 1)
+    while i < n {
+        b := str_byte(arr, i)
+        if b == 93 { break }
+        if b == 44 { i = jx_skip_ws(arr, i + 1); continue }
+        v_end := jx_span_end(arr, i)
+        if v_end <= i { break }
+        svec_push(mut out, str_slice(arr, i, v_end))
+        i = jx_skip_ws(arr, v_end)
+    }
+    return out
+}
+
+// UTF-8 codepoint-aware head+tail newline-aligned truncation (matches server.py MAX_CHARS=50000).
+fn jx_utf8_len(s: str) -> i64 {
+    n := str_len(s)
+    mut chars := 0
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if (b & 0xC0) != 0x80 { chars += 1 }
+        i += 1
+    }
+    return chars
+}
+
+fn jx_truncate_utf8(text: str, limit: i64 = 50000) -> str {
+    total_chars := jx_utf8_len(text)
+    if total_chars <= limit { return text }
+    half := limit / 2
+    n := str_len(text)
+
+    // Find byte index after `half` codepoints
+    mut head_end := 0
+    mut hc := 0
+    while head_end < n and hc < half {
+        if (str_byte(text, head_end) & 0xC0) != 0x80 { hc += 1 }
+        head_end += 1
+        while head_end < n and (str_byte(text, head_end) & 0xC0) == 0x80 { head_end += 1 }
+    }
+
+    // Find byte index `half` codepoints from end
+    mut tail_start := n
+    mut tc := 0
+    while tail_start > 0 and tc < half {
+        tail_start -= 1
+        if (str_byte(text, tail_start) & 0xC0) != 0x80 { tc += 1 }
+    }
+
+    // Align head to last '\n' if > 0
+    mut head_nl := -1
+    mut hi := head_end - 1
+    while hi > 0 {
+        if str_byte(text, hi) == 10 { head_nl = hi; break }
+        hi -= 1
+    }
+    if head_nl > 0 { head_end = head_nl }
+
+    // Align tail to first '\n' + 1 if present
+    mut tail_nl := -1
+    mut ti := tail_start
+    while ti < n {
+        if str_byte(text, ti) == 10 { tail_nl = ti; break }
+        ti += 1
+    }
+    if tail_nl != -1 and tail_nl + 1 < n { tail_start = tail_nl + 1 }
+
+    head_s := str_slice(text, 0, head_end)
+    tail_s := str_slice(text, tail_start, n)
+    omitted := total_chars - jx_utf8_len(head_s) - jx_utf8_len(tail_s)
+
+    mut db := db_new(str_len(head_s) + str_len(tail_s) + 64)
+    db_push_str(mut db, head_s)
+    db_push_str(mut db, "\n... [truncated ")
+    db_push_i64(mut db, omitted)
+    db_push_str(mut db, " chars] ...\n")
+    db_push_str(mut db, tail_s)
+    return db_take_str(move db)
+}
+
+@test
+fn test_jsonx_roundtrip() {
+    doc := "{\"a\":\"xin ch\\u00e0o\\n\",\"b\":{\"x\":123},\"c\":[1,\"two\",true]}"
+    assert(str_eq(jx_obj_get_str(doc, "a"), "xin chào\n"))
+    assert(jx_obj_get_i64(jx_obj_get_raw(doc, "b"), "x", 0) == 123)
+    mut items := jx_arr_items(jx_obj_get_raw(doc, "c"))
+    assert(svec_len(items) == 3)
+    assert(str_eq(jx_unquote(svec_get(items, 1)), "two"))
+    svec_free(move items)
+    trunc := jx_truncate_utf8("line1\nline2\nline3\nline4\n", 14)
+    assert(str_find(trunc, "... [truncated ", 0) >= 0)
+}

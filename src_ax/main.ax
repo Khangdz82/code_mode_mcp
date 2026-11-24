@@ -1,0 +1,365 @@
+// Code Mode Antigravity v3.0.0 — 100% Pure Axon MCP Host, Bridge & Pre-warmed REPL Orchestrator (`src_ax/main.ax`).
+
+use std::ffi
+use std::os
+use std::str
+use std::ds
+use std::fs
+use std::path
+use src_ax::jsonx
+use src_ax::proc
+use src_ax::hub
+use src_ax::cli
+
+fn _cm_find_python(api: PxApi) -> str {
+    ov := px_env_get(api, "CODE_MODE_PYTHON")
+    if str_len(ov) > 0 and fs_is_file(ov) { return ov }
+
+    f_sp := ffi_sym(api.k32, "SearchPathW")
+    if f_sp != 0 {
+        w_out := ffi_alloc(8192)
+        w_py := px_to_wide_alloc(api, "python.exe")
+        n := ffi_call6(f_sp, 0, w_py, 0, 4095, w_out, 0) & 0xFFFFFFFF
+        ffi_free(w_py)
+        if n > 0 and n < 4095 {
+            res := px_from_wide(api, w_out, 8192)
+            ffi_free(w_out)
+            if str_len(res) > 0 { return res }
+        }
+        ffi_free(w_out)
+    }
+    return "python"
+}
+
+@shield
+fn _cm_spawn_worker(api: PxApi, python_exe: str, worker_py: str, cwd: str, br: HbBridge) -> PxProc {
+    mut args := svec_new(4, 256)
+    svec_push(mut args, "-u")
+    svec_push(mut args, worker_py)
+    cmdline := px_build_cmdline(python_exe, args)
+    svec_free(move args)
+
+    mut ek := svec_new(6, 128)
+    mut ev := svec_new(6, 256)
+    svec_push(mut ek, "PYTHONUTF8"); svec_push(mut ev, "1")
+    svec_push(mut ek, "PYTHONDONTWRITEBYTECODE"); svec_push(mut ev, "1")
+    svec_push(mut ek, "CODE_MODE_BRIDGE_PORT"); svec_push(mut ev, f"{br.port}")
+    svec_push(mut ek, "CODE_MODE_BRIDGE_TOKEN"); svec_push(mut ev, br.token)
+
+    p := px_spawn_pipes(api, cmdline, cwd, ek, ev) or px_proc_empty()
+    svec_free(move ek)
+    svec_free(move ev)
+    return p
+}
+
+fn _cm_upstream_summary(hub: HbHub, dll_exists: bool) -> str {
+    core_note := if dll_exists { "Axon native host + core_ax DLL active." } else { "Axon native host active." }
+    cnt := svec_len(hub.srv_names)
+    if cnt == 0 {
+        return f"{core_note} No upstream MCP servers detected yet (call mcp.reload() after configuring)."
+    }
+    names := svec_join(hub.srv_names, ", ")
+    return f"{core_note} Upstream MCP servers (lazy-loaded + schema-cached): {names}."
+}
+
+fn _cm_text_result(text: str, is_error: bool) -> str {
+    capped := jx_truncate_utf8(text, 50000)
+    mut db := db_new(str_len(capped) * 2 + 128)
+    db_push_str(mut db, "{\"content\":[{\"type\":\"text\",\"text\":\"")
+    jx_push_escaped(mut db, capped)
+    db_push_str(mut db, "\"}],\"isError\":")
+    db_push_str(mut db, if is_error { "true}" } else { "false}" })
+    return db_take_str(move db)
+}
+
+fn _cm_rpc_ok(raw_id: str, result_raw: str) -> str {
+    mut db := db_new(str_len(raw_id) + str_len(result_raw) + 48)
+    db_push_str(mut db, "{\"jsonrpc\":\"2.0\",\"id\":")
+    db_push_str(mut db, raw_id)
+    db_push_str(mut db, ",\"result\":")
+    db_push_str(mut db, result_raw)
+    db_push_byte(mut db, 125)
+    return db_take_str(move db)
+}
+
+fn _cm_rpc_err(raw_id: str, code: i64, msg: str) -> str {
+    mut db := db_new(str_len(raw_id) + str_len(msg) + 80)
+    db_push_str(mut db, "{\"jsonrpc\":\"2.0\",\"id\":")
+    db_push_str(mut db, if str_len(raw_id) > 0 { raw_id } else { "null" })
+    db_push_str(mut db, ",\"error\":{\"code\":")
+    db_push_i64(mut db, code)
+    db_push_str(mut db, ",\"message\":\"")
+    jx_push_escaped(mut db, msg)
+    db_push_str(mut db, "\"}}")
+    return db_take_str(move db)
+}
+
+fn _cm_tools_list_json(hub: HbHub, dll_exists: bool) -> str {
+    summary := _cm_upstream_summary(hub, dll_exists)
+    py_desc := "Execute Python in a pre-warmed PERSISTENT session (keeps variables, imports, cwd) to batch multi-step agent workflows into ONE fast call. Built-in globals (no import needed): read, read_many, write, edit, multi_edit, glob, grep, ls, tree, sh, sh_many, fetch, parallel, pmap, bg (run/status/wait/kill), tools_help, and `mcp` (mcp.servers, mcp.search, mcp.describe, mcp.call, mcp.parallel, mcp.<server>.<tool>). " + summary
+    rst_desc := "Reset the Python REPL session: clear variables, imports, and worker background jobs (keeps last cwd and warm upstream MCP connections)."
+
+    mut db := db_new(2048)
+    db_push_str(mut db, "{\"tools\":[{\"name\":\"py_exec\",\"description\":\"")
+    jx_push_escaped(mut db, py_desc)
+    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Python code to execute.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory (optional; persisted across subsequent calls in the session).\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (1-600, default 60).\",\"default\":60}},\"required\":[\"code\"]}},{\"name\":\"py_reset\",\"description\":\"")
+    jx_push_escaped(mut db, rst_desc)
+    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}")
+    return db_take_str(move db)
+}
+
+fn _cm_format_worker_result(resp_line: str) -> str {
+    ok_exec := jx_obj_get_bool(resp_line, "ok", false)
+    stdout_s := jx_obj_get_str(resp_line, "stdout")
+    stderr_s := jx_obj_get_str(resp_line, "stderr")
+    has_val := jx_obj_get_bool(resp_line, "has_value", false)
+    val_s := jx_obj_get_str(resp_line, "value")
+    err_s := jx_obj_get_str(resp_line, "error")
+
+    mut parts := db_new(str_len(stdout_s) + str_len(stderr_s) + str_len(val_s) + 64)
+    if str_len(stdout_s) > 0 {
+        mut se := str_len(stdout_s)
+        while se > 0 {
+            ch := str_byte(stdout_s, se - 1)
+            if ch == 10 or ch == 13 or ch == 32 or ch == 9 { se -= 1 } else { break }
+        }
+        if se > 0 { db_push_str(mut parts, str_slice(stdout_s, 0, se)) }
+    }
+    if str_len(stderr_s) > 0 {
+        mut ee := str_len(stderr_s)
+        while ee > 0 {
+            ch := str_byte(stderr_s, ee - 1)
+            if ch == 10 or ch == 13 or ch == 32 or ch == 9 { ee -= 1 } else { break }
+        }
+        if parts.len > 0 { db_push_byte(mut parts, 10) }
+        db_push_str(mut parts, "[stderr]\n")
+        if ee > 0 { db_push_str(mut parts, str_slice(stderr_s, 0, ee)) }
+    }
+    if has_val {
+        if parts.len > 0 { db_push_byte(mut parts, 10) }
+        db_push_str(mut parts, "[value] ")
+        db_push_str(mut parts, val_s)
+    }
+    if parts.len == 0 {
+        db_push_str(mut parts, if str_len(err_s) > 0 { err_s } else { "(no output)" })
+    } else if str_len(err_s) > 0 {
+        db_push_byte(mut parts, 10)
+        db_push_str(mut parts, err_s)
+    }
+    return _cm_text_result(db_take_str(move parts), not ok_exec)
+}
+
+fn _cm_prewarm_mcp(mut hub: HbHub, selector: str) {
+    sel := _hb_lower_ascii(selector)
+    if str_len(sel) == 0 or str_eq(sel, "0") or str_eq(sel, "false") or str_eq(sel, "no") { return }
+    cnt := svec_len(hub.srv_names)
+    want_all := str_eq(sel, "1") or str_eq(sel, "true") or str_eq(sel, "all") or str_eq(sel, "*")
+    mut i := 0
+    while i < cnt {
+        sname := "" + svec_get(hub.srv_names, i)
+        sattr := "" + svec_get(hub.srv_attrs, i)
+        if want_all or str_find(sel, _hb_lower_ascii(sname), 0) >= 0 or str_find(sel, _hb_lower_ascii(sattr), 0) >= 0 {
+            _ := _hb_fetch_all_tools(mut hub, i) or ""
+        }
+        i += 1
+    }
+}
+
+@shield
+fn main() -> i32 {
+    api := px_init()
+    self_exe := px_self_exe(api)
+    base_dir := px_dirname(self_exe)
+    worker_py := path_join(base_dir, "worker.py")
+    dll_exists := fs_is_file(path_join(path_join(base_dir, "core_ax"), "code_mode_core.dll"))
+
+    // CLI mode check (`--preview`, `--print-json`, `--write`, `--claude`, `--cursor`, `--windsurf`, `--all`, `--wrap-mcp`, `--unwrap-mcp`, `--help`)
+    argc := args_count()
+    mut is_cli := false
+    mut ai := 1
+    while ai < argc {
+        arg := args_get(ai)
+        if str_eq(arg, "--write") or str_eq(arg, "--wrap-mcp") or str_eq(arg, "--unwrap-mcp") or str_eq(arg, "--preview") or str_eq(arg, "--print-json") or str_eq(arg, "--claude") or str_eq(arg, "--cursor") or str_eq(arg, "--windsurf") or str_eq(arg, "--all") or str_eq(arg, "--no-plugin") or str_eq(arg, "--help") or str_eq(arg, "-h") {
+            is_cli = true
+            break
+        }
+        ai += 1
+    }
+    if is_cli {
+        return cl_run_cli(api, self_exe, base_dir)
+    }
+
+    // MCP stdio server mode
+    python_exe := _cm_find_python(api)
+    mut last_cwd := sys_cwd()
+    mut hub := hb_new(api, self_exe, path_join(base_dir, "server.py"))
+    hb_reload(mut hub)
+    mut br := hb_bridge_start(api) or HbBridge(ln = TcpListener(fd = -1, port = 0, api = NetApi(lib = 0, is_win = true, fn_socket = 0, fn_bind = 0, fn_listen = 0, fn_accept = 0, fn_connect = 0, fn_send = 0, fn_recv = 0, fn_sendto = 0, fn_recvfrom = 0, fn_setsockopt = 0, fn_close = 0, fn_gethostbyname = 0)), port = 0, token = "", client_fds = ibuf_new(2), rb_ptrs = ibuf_new(2), rb_lens = ibuf_new(2), rb_caps = ibuf_new(2))
+
+    // Pre-warm worker asynchronously right at server boot
+    mut worker := _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
+
+    prewarm_mcp := px_env_get(api, "CODE_MODE_PREWARM_MCP")
+    if str_len(prewarm_mcp) > 0 {
+        _cm_prewarm_mcp(mut hub, prewarm_mcp)
+    }
+
+    mut st_buf := db_new(65536)
+    mut line_buf := db_new(65536)
+    mut w_line := db_new(65536)
+
+    while true {
+        nread := px_stdin_read_line(api, mut st_buf, mut line_buf)
+        if nread < 0 { break }
+        if nread == 0 { continue }
+
+        line := db_to_str(line_buf)
+        p0 := jx_skip_ws(line, 0)
+        if p0 >= str_len(line) { continue }
+        if str_byte(line, p0) != 123 {
+            px_stdout_write_line(api, _cm_rpc_err("", -32700, "Parse error"))
+            continue
+        }
+
+        method := jx_obj_get_str(line, "method")
+        if str_len(method) == 0 { continue }
+        raw_id := jx_obj_get_raw(line, "id")
+        if str_len(raw_id) == 0 { continue } // JSON-RPC notification
+
+        params := jx_obj_get_raw(line, "params")
+
+        if str_eq(method, "initialize") {
+            req_proto := jx_obj_get_str(params, "protocolVersion")
+            proto := if str_len(req_proto) > 0 { req_proto } else { "2025-06-18" }
+            instr := "Code Mode: batch multi-file reads, searches, edits, shell commands, HTTP fetches, and upstream MCP calls into a single `py_exec` script using parallel()/pmap()/sh_many()/mcp.parallel(). Call `tools_help()` for signatures or `mcp.search(query)` / `mcp.describe(tool)` for progressive MCP discovery. " + _cm_upstream_summary(hub, dll_exists)
+            mut rdb := db_new(1024)
+            db_push_str(mut rdb, "{\"protocolVersion\":\"")
+            jx_push_escaped(mut rdb, proto)
+            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"3.0.0-axon\"},\"instructions\":\"")
+            jx_push_escaped(mut rdb, instr)
+            db_push_str(mut rdb, "\"}")
+            px_stdout_write_line(api, _cm_rpc_ok(raw_id, db_take_str(move rdb)))
+        } else if str_eq(method, "ping") {
+            px_stdout_write_line(api, _cm_rpc_ok(raw_id, "{}"))
+        } else if str_eq(method, "tools/list") {
+            px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_tools_list_json(hub, dll_exists)))
+        } else if str_eq(method, "resources/list") or str_eq(method, "resources/templates/list") {
+            px_stdout_write_line(api, _cm_rpc_ok(raw_id, "{\"resources\":[]}"))
+        } else if str_eq(method, "prompts/list") {
+            px_stdout_write_line(api, _cm_rpc_ok(raw_id, "{\"prompts\":[]}"))
+        } else if str_eq(method, "logging/setLevel") {
+            px_stdout_write_line(api, _cm_rpc_ok(raw_id, "{}"))
+        } else if str_eq(method, "completion/complete") {
+            px_stdout_write_line(api, _cm_rpc_ok(raw_id, "{\"completion\":{\"values\":[]}}"))
+        } else if str_eq(method, "tools/call") {
+            tname := jx_obj_get_str(params, "name")
+            targs := jx_obj_get_raw(params, "arguments")
+            if str_eq(tname, "py_reset") {
+                px_proc_close(api, mut worker)
+                db_free(move worker.read_buf)
+                worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
+                px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Python session reset.", false)))
+            } else if str_eq(tname, "py_exec") {
+                code := jx_obj_get_str(targs, "code")
+                if jx_skip_ws(code, 0) >= str_len(code) {
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Missing required parameter 'code'.", true)))
+                    continue
+                }
+                req_cwd := jx_obj_get_str(targs, "cwd")
+                if str_len(req_cwd) > 0 and not fs_is_dir(req_cwd) {
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(f"Directory does not exist: {req_cwd}", true)))
+                    continue
+                }
+                if str_len(req_cwd) > 0 { last_cwd = req_cwd }
+
+                mut to_s := jx_obj_get_i64(targs, "timeout", 60)
+                if to_s < 1 { to_s = 1 }
+                if to_s > 600 { to_s = 600 }
+
+                if not px_proc_is_alive(api, mut worker) {
+                    px_proc_close(api, mut worker)
+                    db_free(move worker.read_buf)
+                    worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
+                }
+
+                mut wreq := db_new(str_len(code) * 2 + 128)
+                db_push_byte(mut wreq, 123)
+                jx_kv_str(mut wreq, "code", code)
+                if str_len(req_cwd) > 0 { jx_kv_str(mut wreq, "cwd", req_cwd) }
+                db_push_byte(mut wreq, 125)
+                sent := px_proc_write_line(api, worker, db_take_str(move wreq))
+                if not sent {
+                    px_proc_close(api, mut worker)
+                    db_free(move worker.read_buf)
+                    worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Failed to send code to the Python worker.", true)))
+                    continue
+                }
+
+                // Event-loop multiplex: instant <0.1ms spin for fast calls + select()-backed MCP bridge multiplexing
+                t_deadline := clock_ns() + to_s * 1000000000
+                mut got_line := false
+                mut timed_out := false
+                mut worker_died := false
+                mut spin := 0
+
+                while true {
+                    pk := px_proc_pump_nb(api, mut worker)
+                    if px_proc_pop_line(mut worker, mut w_line) {
+                        got_line = true
+                        break
+                    }
+                    if pk == -1 or not px_proc_is_alive(api, mut worker) {
+                        // Drain once more in case output arrived before exit
+                        _ := px_proc_pump_nb(api, mut worker)
+                        if px_proc_pop_line(mut worker, mut w_line) {
+                            got_line = true
+                        } else {
+                            worker_died = true
+                        }
+                        break
+                    }
+                    if clock_ns() >= t_deadline {
+                        timed_out = true
+                        break
+                    }
+                    if spin < 40 {
+                        hb_bridge_step(mut hub, mut br, 0)
+                        spin += 1
+                    } else {
+                        hb_bridge_step(mut hub, mut br, 2)
+                    }
+                }
+
+                if got_line {
+                    w_resp := db_to_str(w_line)
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_format_worker_result(w_resp)))
+                } else if timed_out {
+                    px_proc_close(api, mut worker)
+                    db_free(move worker.read_buf)
+                    worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(f"Timed out after {to_s}s. Python worker was stopped; session state was lost.", true)))
+                } else if worker_died {
+                    px_proc_close(api, mut worker)
+                    db_free(move worker.read_buf)
+                    worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Python worker exited unexpectedly.", true)))
+                }
+            } else {
+                px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(f"Unknown tool '{tname}'.", true)))
+            }
+        } else {
+            px_stdout_write_line(api, _cm_rpc_err(raw_id, -32601, f"Method not found: {method}"))
+        }
+    }
+
+    db_free(move w_line)
+    db_free(move line_buf)
+    db_free(move st_buf)
+    px_proc_close(api, mut worker)
+    db_free(move worker.read_buf)
+    hb_bridge_stop(mut br)
+    hb_close_all(mut hub)
+    hb_free(move hub)
+    return 0
+}
