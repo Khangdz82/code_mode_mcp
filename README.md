@@ -90,16 +90,19 @@ results = mcp.parallel([
 print({"hits": len(hits), "tests_ok": all(c.ok for c in checks), "mcp": len(results)})
 ```
 
-## Built-in API Inside `py_exec`
+## Built-in API Inside `py_exec` (42 Tools)
 
 | Group | Functions |
 |---|---|
-| **Files & Edits** | `read(path, start_line, end_line, numbered)`, `read_many(paths)`, `write(path, content)`, `edit(path, old, new, show_diff)`, `multi_edit(path, edits)` |
-| **Search & Tree** | `glob(pattern, root)`, `grep(pattern, path, glob_filter, ignore_case, regex, files_only)`, `ls(path, depth)`, `tree(path, max_depth)` |
-| **Shell & HTTP** | `sh(cmd, cwd, timeout, check)`, `sh_many(cmds)`, `fetch(url, method, headers, params, json_body)` |
-| **Concurrency** | `parallel(*fns)`, `pmap(fn, items)`, `bg.run(target)` / `bg.status()` / `bg.wait()` / `bg.kill()` |
-| **Upstream MCP** | `mcp.servers()`, `mcp.search(query)`, `mcp.describe(target, tool)`, `mcp.call(server, tool, **kw)`, `mcp.parallel(calls)`, `mcp.<server>.<tool>(**kw)`, `mcp.reload()` |
-| **Help** | `tools_help()` / `tools_help("edit")` |
+| **Read & Inspect (7)** | `read`, `read_many`, `read_bytes`, `head`, `tail`, `stat`, `hash_file` |
+| **Create, Edit & FS (10)** | `create_file`, `write`, `write_bytes`, `edit`, `multi_edit`, `diff`, `mkdir`, `cp`, `mv`, `rm` |
+| **Search & Symbols (5)** | `glob`, `grep`, `ls`, `tree`, `find_symbols` |
+| **Shell & Env (6)** | `sh`, `sh_many`, `which`, `env`, `pwd`, `cd` |
+| **Web & Network (5)** | `fetch`, `fetch_text`, `web_search`, `download`, `port_open` |
+| **Data & SQLite (4)** | `read_json`, `write_json`, `read_csv`, `sqlite_query` |
+| **Concurrency (3)** | `parallel(*fns)`, `pmap(fn, items)`, `bg.run` / `bg.status` / `bg.wait` / `bg.kill` |
+| **Upstream MCP (1)** | `mcp.servers()`, `mcp.search(query)`, `mcp.describe(target, tool)`, `mcp.call(server, tool, **kw)`, `mcp.parallel(calls)`, `mcp.<server>.<tool>(**kw)`, `mcp.reload()` |
+| **Help (1)** | `tools_help()` / `tools_help("web_search")` |
 
 ### Environment Variables
 

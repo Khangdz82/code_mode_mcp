@@ -2,5 +2,5 @@
 lock-version = 1
 package = "code-mode-antigravity"
 version = "3.0.0"
-entry = "src_ax\main.ax"
-content-fnv64 = "62df9a01ca9aeff1"
+entry = "src_ax/main.ax"
+content-fnv64 = "d627135c625d6c94"

@@ -22,6 +22,22 @@ class _TestHttpHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(body)
+        elif self.path.startswith("/page"):
+            html = (
+                "<html><head><title>Code Mode Page</title>"
+                "<script>ignored()</script></head>"
+                "<body><h1>Title</h1><p>Hello <b>World</b></p>"
+                '<a href="https://example.com/docs">Docs</a></body></html>'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html)
+        elif self.path.startswith("/blob"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.end_headers()
+            self.wfile.write(b"BIN12345")
         else:
             self.send_response(404)
             self.end_headers()
@@ -155,7 +171,7 @@ def test_builtin_toolkit():
             sess = _McpSession({"CODE_MODE_NO_UPSTREAMS": "1"})
             try:
                 code = f"""
-import json, time
+import json, os, time
 # 1. write / read / read_many / edit / multi_edit / local import in cwd
 write("local_mod.py", "MAGIC = 777\\n")
 import local_mod
@@ -227,18 +243,87 @@ jid = bg.run([r"{sys.executable}", "-c", "print('bg_done')"], name="bgtest")
 st = bg.wait(jid, timeout=10)
 assert st["done"] and st["returncode"] == 0 and "bg_done" in st["output_tail"], st
 
-# 5. fetch
+# 5. fetch, fetch_text, download, port_open, web_search (offline stub)
 g = fetch("http://127.0.0.1:{port}/ping", params={{"x": "1"}})
 assert g.ok and g.status == 200 and g.json()["ok"] is True
 p = fetch("http://127.0.0.1:{port}/echo", method="POST", json_body={{"hello": "code-mode"}})
 assert p.status == 201 and p.json() == {{"echo": {{"hello": "code-mode"}}}}
 nf = fetch("http://127.0.0.1:{port}/missing")
 assert not nf.ok and nf.status == 404 and nf.text == "not found"
+ft = fetch_text("http://127.0.0.1:{port}/page")
+assert ft["ok"] and ft["title"] == "Code Mode Page" and "ignored" not in ft["text"]
+assert "Hello World" in ft["text"] and ft["links"] == [{{"text": "Docs", "url": "https://example.com/docs"}}]
+dl = download("http://127.0.0.1:{port}/blob", "dl/blob.bin")
+assert dl["bytes"] == 8 and read_bytes("dl/blob.bin") == b"BIN12345"
+assert port_open("127.0.0.1", {port}) is True
 
-# 6. tools_help
+import toolkit as _tk
+_orig_fetch = _tk.fetch
+try:
+    def _mock_fetch(url, **kw):
+        if "api.duckduckgo.com" in url:
+            payload = json.dumps({{"Heading": "Axon", "AbstractText": "Axon lang", "AbstractURL": "https://axon.example/1"}}).encode()
+        else:
+            payload = json.dumps({{"query": {{"search": [{{"title": "Axon", "snippet": "<b>Axon</b> doc"}}]}}}}).encode()
+        return _tk.FetchResult(url=url, status=200, headers={{}}, body=payload, duration_ms=1.0)
+    _tk.fetch = _mock_fetch
+    ws = web_search("Axon", max_results=5)
+    assert len(ws) == 2 and ws[0]["source"] == "duckduckgo" and ws[1]["source"] == "wikipedia"
+    assert "<b>" not in ws[1]["snippet"]
+finally:
+    _tk.fetch = _orig_fetch
+
+# 6. create_file, FS ops, head/tail/stat/hash/diff, find_symbols, env/pwd/cd
+cf = create_file("fs_test/created.txt", "line1\\nline2\\nline3\\n")
+assert cf["created"] and cf["lines"] == 3
+try:
+    create_file("fs_test/created.txt", "dup")
+    raise AssertionError("expected FileExistsError")
+except FileExistsError:
+    pass
+create_file("fs_test/created.txt", "l1\\nl2\\nl3\\nl4\\n", overwrite=True)
+assert head("fs_test/created.txt", 2) == "l1\\nl2\\n"
+assert tail("fs_test/created.txt", 2) == "l3\\nl4\\n"
+assert stat("fs_test/created.txt")["type"] == "file"
+assert len(hash_file("fs_test/created.txt")) == 64
+write_bytes("fs_test/raw.bin", b"\\x00\\x01XYZ")
+assert read_bytes("fs_test/raw.bin", offset=2, length=3) == b"XYZ"
+mkdir("fs_test/sub")
+cp("fs_test/created.txt", "fs_test/sub/copied.txt")
+mv("fs_test/sub/copied.txt", "fs_test/sub/moved.txt")
+assert "diff_line" in diff("a\\n", "a\\ndiff_line\\n")
+rm("fs_test/sub", recursive=True)
+assert not stat("fs_test/sub")["exists"]
+create_file("sym_sample.py", "def alpha():\\n    return 1\\n\\nclass Beta:\\n    pass\\n")
+syms = [s["name"] for s in find_symbols("sym_sample.py")]
+assert syms == ["alpha", "Beta"], syms
+assert which(r"{sys.executable}") or which("python")
+assert isinstance(env(), dict)
+_orig_cwd = pwd()
+assert os.path.basename(cd("fs_test")) == "fs_test"
+cd(_orig_cwd)
+
+# 7. JSON, CSV, SQLite
+write_json("data/cfg.json", {{"k": [1, 2]}})
+assert read_json("data/cfg.json") == {{"k": [1, 2]}}
+assert read_json("data/missing.json", default={{"fallback": True}}) == {{"fallback": True}}
+write("data/rows.csv", "name,val\\na,10\\nb,20\\n")
+assert read_csv("data/rows.csv") == [{{"name": "a", "val": "10"}}, {{"name": "b", "val": "20"}}]
+sqlite_query("data/test.db", "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", write=True)
+sqlite_query("data/test.db", "INSERT INTO items (name) VALUES (?)", ("ok",), write=True)
+assert sqlite_query("data/test.db", "SELECT name FROM items") == [{{"name": "ok"}}]
+try:
+    sqlite_query("data/test.db", "INSERT INTO items (name) VALUES ('ro_fail')")
+    raise AssertionError("expected read-only OperationalError")
+except Exception:
+    pass
+
+# 8. tools_help (exact 42-tool standard suite)
 help_all = tools_help()
-assert "read(" in help_all and "grep(" in help_all and "mcp" in help_all
-print(f"TOOLKIT_OK sh_many_s={{par_elapsed:.3f}}")
+help_lines = help_all.splitlines()
+assert len(help_lines) == 42, f"expected 42 tools, got {{len(help_lines)}}:\\n{{help_all}}"
+assert "read(" in help_all and "create_file(" in help_all and "web_search(" in help_all and "mcp" in help_all
+print(f"TOOLKIT_OK tools={{len(help_lines)}} sh_many_s={{par_elapsed:.3f}}")
 """
                 res = sess.py_exec(code, cwd=tmp)
                 out = res["result"]["content"][0]["text"]

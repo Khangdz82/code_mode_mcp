@@ -96,7 +96,7 @@ fn _cm_rpc_err(raw_id: str, code: i64, msg: str) -> str {
 
 fn _cm_tools_list_json(hub: HbHub, dll_exists: bool) -> str {
     summary := _cm_upstream_summary(hub, dll_exists)
-    py_desc := "Execute Python in a pre-warmed PERSISTENT session (keeps variables, imports, cwd) to batch multi-step agent workflows into ONE fast call. Built-in globals (no import needed): read, read_many, write, edit, multi_edit, glob, grep, ls, tree, sh, sh_many, fetch, parallel, pmap, bg (run/status/wait/kill), tools_help, and `mcp` (mcp.servers, mcp.search, mcp.describe, mcp.call, mcp.parallel, mcp.<server>.<tool>). " + summary
+    py_desc := "Execute Python in a pre-warmed PERSISTENT session (keeps variables, imports, cwd) to batch multi-step agent workflows into ONE fast call. 42 built-in globals (no import needed): read, read_many, read_bytes, head, tail, stat, hash_file, create_file, write, write_bytes, edit, multi_edit, diff, mkdir, cp, mv, rm, glob, grep, ls, tree, find_symbols, sh, sh_many, which, env, pwd, cd, fetch, fetch_text, web_search, download, port_open, read_json, write_json, read_csv, sqlite_query, parallel, pmap, bg (run/status/wait/kill), tools_help, and `mcp` (mcp.servers, mcp.search, mcp.describe, mcp.call, mcp.parallel, mcp.<server>.<tool>). " + summary
     rst_desc := "Reset the Python REPL session: clear variables, imports, and worker background jobs (keeps last cwd and warm upstream MCP connections)."
 
     mut db := db_new(2048)

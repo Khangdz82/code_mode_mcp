@@ -1,15 +1,23 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """Zero-dependency built-in agent toolkit exposed inside Code Mode py_exec."""
+import ast
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
 from dataclasses import dataclass, field
 import difflib
+import hashlib
+from html.parser import HTMLParser
 import inspect
 import itertools
 import json
 import os
 import re
+import shutil
 import signal
+import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -210,6 +218,82 @@ def read_many(paths, max_workers=8, on_error="raise", **kwargs):
     return results
 
 
+def read_bytes(path, offset=0, length=None):
+    """Read raw bytes from a file, optionally starting at byte offset with max length."""
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    if length is not None and length < 0:
+        raise ValueError("length must be >= 0")
+    target = _resolve_path(path)
+    with open(target, "rb") as fh:
+        if offset:
+            fh.seek(offset)
+        return fh.read() if length is None else fh.read(length)
+
+
+def head(path, n=50, encoding="utf-8", errors="replace"):
+    """Read the first n lines of a text file."""
+    if n < 0:
+        raise ValueError("n must be >= 0")
+    target = _resolve_path(path)
+    with open(target, "r", encoding=encoding, errors=errors) as fh:
+        return "".join(itertools.islice(fh, n))
+
+
+def tail(path, n=50, encoding="utf-8", errors="replace"):
+    """Read the last n lines of a text file using bounded memory."""
+    if n < 0:
+        raise ValueError("n must be >= 0")
+    if n == 0:
+        return ""
+    target = _resolve_path(path)
+    with open(target, "r", encoding=encoding, errors=errors) as fh:
+        return "".join(deque(fh, maxlen=n))
+
+
+def stat(path):
+    """Return file or directory metadata (exists, type, size, mtime, ctime, mode)."""
+    target = _resolve_path(path)
+    if not os.path.exists(target):
+        return {"path": target, "exists": False}
+    st = os.stat(target)
+    kind = "dir" if os.path.isdir(target) else ("file" if os.path.isfile(target) else "other")
+    return {
+        "path": target,
+        "exists": True,
+        "type": kind,
+        "size": st.st_size,
+        "mtime": st.st_mtime,
+        "ctime": st.st_ctime,
+        "mode": oct(st.st_mode),
+    }
+
+
+def hash_file(path, algo="sha256"):
+    """Compute hex cryptographic digest of a file (sha256, sha1, md5, blake2b, etc.)."""
+    target = _resolve_path(path)
+    h = hashlib.new(algo)
+    with open(target, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def create_file(path, content="", overwrite=False, create_dirs=True, encoding="utf-8"):
+    """Create a new text file (fails with FileExistsError unless overwrite=True)."""
+    target = _resolve_path(path)
+    if create_dirs:
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    mode = "w" if overwrite else "x"
+    with open(target, mode, encoding=encoding, newline="") as fh:
+        fh.write(content)
+    byte_count = len(content.encode(encoding, errors="replace"))
+    line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
+    return {"path": target, "bytes": byte_count, "lines": line_count, "created": True}
+
+
 def write(path, content, create_dirs=True, encoding="utf-8", append=False):
     """Write or append text to a file, creating parent directories by default."""
     target = _resolve_path(path)
@@ -223,6 +307,19 @@ def write(path, content, create_dirs=True, encoding="utf-8", append=False):
     byte_count = len(content.encode(encoding, errors="replace"))
     line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
     return {"path": target, "bytes": byte_count, "lines": line_count, "mode": "append" if append else "write"}
+
+
+def write_bytes(path, data, create_dirs=True):
+    """Write raw bytes to a file, creating parent directories by default."""
+    target = _resolve_path(path)
+    if create_dirs:
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    raw = bytes(data)
+    with open(target, "wb") as fh:
+        fh.write(raw)
+    return {"path": target, "bytes": len(raw)}
 
 
 def _apply_edit(text, old, new, replace_all=False, expected_count=None, path="<memory>"):
@@ -295,6 +392,74 @@ def multi_edit(path, edits, show_diff=False, encoding="utf-8"):
             )
         )
     return result
+
+
+def diff(a, b, from_file="a", to_file="b", files=False, context=3):
+    """Return a unified diff between two strings (or two file paths when files=True)."""
+    if files:
+        from_file = a if from_file == "a" else from_file
+        to_file = b if to_file == "b" else to_file
+        a = read(a)
+        b = read(b)
+    return "".join(
+        difflib.unified_diff(
+            a.splitlines(keepends=True),
+            b.splitlines(keepends=True),
+            fromfile=from_file,
+            tofile=to_file,
+            n=context,
+        )
+    )
+
+
+def mkdir(path, exist_ok=True):
+    """Create a directory (and any missing parent directories)."""
+    target = _resolve_path(path)
+    os.makedirs(target, exist_ok=exist_ok)
+    return {"path": target, "created": True}
+
+
+def cp(src, dst, overwrite=True):
+    """Copy a file or directory to dst."""
+    src_p = _resolve_path(src)
+    dst_p = _resolve_path(dst)
+    if os.path.isdir(src_p):
+        shutil.copytree(src_p, dst_p, dirs_exist_ok=overwrite)
+        return {"src": src_p, "dst": dst_p, "type": "dir"}
+    parent = os.path.dirname(dst_p)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if not overwrite and os.path.exists(dst_p):
+        raise FileExistsError(f"Destination exists: {dst_p}")
+    shutil.copy2(src_p, dst_p)
+    return {"src": src_p, "dst": dst_p, "type": "file"}
+
+
+def mv(src, dst):
+    """Move or rename a file or directory."""
+    src_p = _resolve_path(src)
+    dst_p = _resolve_path(dst)
+    parent = os.path.dirname(dst_p)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    out = shutil.move(src_p, dst_p)
+    return {"src": src_p, "dst": os.path.abspath(out)}
+
+
+def rm(path, recursive=False, missing_ok=True):
+    """Delete a file or directory (requires recursive=True for directories)."""
+    target = _resolve_path(path)
+    if not os.path.exists(target) and not os.path.islink(target):
+        if missing_ok:
+            return {"path": target, "deleted": False}
+        raise FileNotFoundError(target)
+    if os.path.isdir(target) and not os.path.islink(target):
+        if not recursive:
+            raise IsADirectoryError(f"Pass recursive=True to remove directory: {target}")
+        shutil.rmtree(target)
+    else:
+        os.unlink(target)
+    return {"path": target, "deleted": True}
 
 
 def _extract_ext_hint(pattern):
@@ -754,6 +919,339 @@ def fetch(url, method="GET", headers=None, params=None, json_body=None, data=Non
     return FetchResult(url=final_url, status=status, headers=resp_headers, body=raw, duration_ms=duration_ms)
 
 
+_SYM_RX = re.compile(
+    r"^\s*(?:export\s+)?(?:async\s+)?(?P<kind>def|class|fn|struct|interface|function)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def find_symbols(path=".", kind=None, limit=300):
+    """Extract function, class, and struct symbols from a file or directory."""
+    target = _resolve_path(path)
+    if os.path.isfile(target):
+        files = [(target, os.path.basename(target))]
+    else:
+        files = list(_walk_files(root=target, ignore=DEFAULT_IGNORES, include_hidden=False))
+
+    out = []
+    for abs_p, rel_p in files:
+        ext = os.path.splitext(abs_p)[1].lower()
+        if ext == ".py":
+            try:
+                src = read(abs_p)
+                tree_ast = ast.parse(src)
+                for node in ast.walk(tree_ast):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        k = "class" if isinstance(node, ast.ClassDef) else "function"
+                        if kind and k != kind:
+                            continue
+                        out.append({"file": rel_p, "line": node.lineno, "kind": k, "name": node.name})
+                        if len(out) >= limit:
+                            break
+            except (OSError, SyntaxError):
+                pass
+        elif ext in (".ax", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java"):
+            try:
+                with open(abs_p, "r", encoding="utf-8", errors="replace") as fh:
+                    for lineno, line in enumerate(fh, start=1):
+                        m = _SYM_RX.match(line)
+                        if m:
+                            raw_k = m.group("kind")
+                            k = "class" if raw_k in ("class", "struct", "interface") else "function"
+                            if kind and k != kind:
+                                continue
+                            out.append({"file": rel_p, "line": lineno, "kind": k, "name": m.group("name")})
+                            if len(out) >= limit:
+                                break
+            except OSError:
+                pass
+        if len(out) >= limit:
+            break
+    out.sort(key=lambda item: (item["file"], item["line"]))
+    return out[:limit]
+
+
+def which(cmd):
+    """Locate an executable on PATH (shutil.which wrapper)."""
+    return shutil.which(cmd)
+
+
+def env(name=None, default=None):
+    """Read one environment variable or return a copy of all environment variables."""
+    if name is None:
+        return dict(os.environ)
+    return os.environ.get(name, default)
+
+
+def pwd():
+    """Return current working directory."""
+    return os.getcwd()
+
+
+def cd(path):
+    """Change current working directory and return the new absolute path."""
+    target = _resolve_path(path)
+    os.chdir(target)
+    return os.getcwd()
+
+
+class _HtmlTextParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self.title = []
+        self.chunks = []
+        self.links = []
+        self._cur_href = None
+        self._cur_link_txt = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg"):
+            self._skip_depth += 1
+        elif t == "title":
+            self._in_title = True
+        elif t == "a":
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    self._cur_href = v
+                    self._cur_link_txt = []
+                    break
+        elif t in ("p", "br", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"):
+            self.chunks.append("\n")
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg") and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif t == "title":
+            self._in_title = False
+        elif t == "a" and self._cur_href is not None:
+            label = " ".join("".join(self._cur_link_txt).split())
+            if self._cur_href.startswith(("http://", "https://")):
+                self.links.append({"text": label, "url": self._cur_href})
+            self._cur_href = None
+            self._cur_link_txt = []
+
+    def handle_data(self, data):
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self.title.append(data)
+        if self._cur_href is not None:
+            self._cur_link_txt.append(data)
+        self.chunks.append(data)
+
+
+def fetch_text(url, headers=None, timeout=30, max_chars=50000):
+    """Fetch a web page and extract clean readable text, title, and HTTP links."""
+    req_headers = {"User-Agent": "code-mode/3.0"}
+    if headers:
+        req_headers.update(headers)
+    res = fetch(url, headers=req_headers, timeout=timeout)
+    ctype = (res.headers.get("Content-Type") or "").lower()
+    raw_text = res.text
+    if "html" in ctype or "<html" in raw_text[:512].lower():
+        parser = _HtmlTextParser()
+        parser.feed(raw_text)
+        parser.close()
+        lines = [" ".join(ln.split()) for ln in "".join(parser.chunks).splitlines()]
+        clean = "\n".join(ln for ln in lines if ln)
+        title = " ".join("".join(parser.title).split())
+        links = parser.links[:100]
+    else:
+        clean = raw_text
+        title = ""
+        links = []
+    if max_chars is not None and len(clean) > max_chars:
+        clean = clean[:max_chars] + f"\n... [truncated {len(clean) - max_chars} chars]"
+    return {"url": res.url, "status": res.status, "ok": res.ok, "title": title, "text": clean, "links": links}
+
+
+def _strip_html_tags(raw):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", raw or "")).strip()
+
+
+def _search_ddg_instant(query, limit, timeout):
+    res = fetch(
+        "https://api.duckduckgo.com/",
+        params={"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"},
+        headers={"User-Agent": "code-mode/3.0"},
+        timeout=timeout,
+    )
+    if not res.ok:
+        return []
+    data = res.json()
+    out = []
+    if data.get("AbstractText") and data.get("AbstractURL"):
+        out.append({
+            "title": data.get("Heading") or query,
+            "url": data["AbstractURL"],
+            "snippet": data["AbstractText"],
+            "source": "duckduckgo",
+        })
+    for item in data.get("Results") or []:
+        if item.get("FirstURL") and item.get("Text"):
+            out.append({"title": item["Text"][:120], "url": item["FirstURL"], "snippet": item["Text"], "source": "duckduckgo"})
+    for topic in data.get("RelatedTopics") or []:
+        if isinstance(topic, dict) and topic.get("FirstURL") and topic.get("Text"):
+            out.append({"title": topic["Text"].split(" - ", 1)[0][:120], "url": topic["FirstURL"], "snippet": topic["Text"], "source": "duckduckgo"})
+        elif isinstance(topic, dict) and isinstance(topic.get("Topics"), list):
+            for sub in topic["Topics"]:
+                if isinstance(sub, dict) and sub.get("FirstURL") and sub.get("Text"):
+                    out.append({"title": sub["Text"].split(" - ", 1)[0][:120], "url": sub["FirstURL"], "snippet": sub["Text"], "source": "duckduckgo"})
+    return out[:limit]
+
+
+def _search_wikipedia(query, limit, timeout):
+    res = fetch(
+        "https://en.wikipedia.org/w/api.php",
+        params={"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": str(limit)},
+        headers={"User-Agent": "code-mode/3.0"},
+        timeout=timeout,
+    )
+    if not res.ok:
+        return []
+    data = res.json()
+    out = []
+    for item in (data.get("query") or {}).get("search") or []:
+        title = item.get("title") or ""
+        slug = urllib.parse.quote(title.replace(" ", "_"))
+        out.append({
+            "title": title,
+            "url": f"https://en.wikipedia.org/wiki/{slug}",
+            "snippet": _strip_html_tags(item.get("snippet")),
+            "source": "wikipedia",
+        })
+    return out[:limit]
+
+
+def web_search(query, max_results=8, timeout=20, provider="auto"):
+    """Search the web (uses TAVILY/BRAVE/SERPER/SEARXNG env if set, else open DDG+Wikipedia APIs)."""
+    prov = (provider or "auto").lower()
+    tavily_key = os.environ.get("TAVILY_API_KEY", "").strip()
+    brave_key = os.environ.get("BRAVE_API_KEY", "").strip()
+    serper_key = os.environ.get("SERPER_API_KEY", "").strip()
+    searx_url = os.environ.get("SEARXNG_URL", "").strip()
+
+    if prov == "tavily" or (prov == "auto" and tavily_key):
+        r = fetch("https://api.tavily.com/search", method="POST", json_body={"api_key": tavily_key, "query": query, "max_results": max_results}, timeout=timeout)
+        r_json = r.json()
+        return [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": x.get("content", ""), "source": "tavily"} for x in (r_json.get("results") or [])[:max_results]]
+
+    if prov == "brave" or (prov == "auto" and brave_key):
+        r = fetch("https://api.search.brave.com/res/v1/web/search", params={"q": query, "count": str(max_results)}, headers={"X-Subscription-Token": brave_key, "Accept": "application/json"}, timeout=timeout)
+        r_json = r.json()
+        return [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": x.get("description", ""), "source": "brave"} for x in ((r_json.get("web") or {}).get("results") or [])[:max_results]]
+
+    if prov == "serper" or (prov == "auto" and serper_key):
+        r = fetch("https://google.serper.dev/search", method="POST", headers={"X-API-KEY": serper_key}, json_body={"q": query, "num": max_results}, timeout=timeout)
+        r_json = r.json()
+        return [{"title": x.get("title", ""), "url": x.get("link", ""), "snippet": x.get("snippet", ""), "source": "serper"} for x in (r_json.get("organic") or [])[:max_results]]
+
+    if prov == "searxng" or (prov == "auto" and searx_url):
+        r = fetch(searx_url.rstrip("/") + "/search", params={"q": query, "format": "json"}, headers={"User-Agent": "code-mode/3.0"}, timeout=timeout)
+        r_json = r.json()
+        return [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": x.get("content", ""), "source": "searxng"} for x in (r_json.get("results") or [])[:max_results]]
+
+    if prov == "ddg":
+        return _search_ddg_instant(query, max_results, timeout)
+    if prov == "wiki":
+        return _search_wikipedia(query, max_results, timeout)
+
+    ddg_hits, wiki_hits = parallel(
+        lambda: _search_ddg_instant(query, max_results, timeout),
+        lambda: _search_wikipedia(query, max_results, timeout),
+        return_exceptions=True,
+    )
+    merged = []
+    seen_urls = set()
+    for bucket in (ddg_hits, wiki_hits):
+        if isinstance(bucket, list):
+            for item in bucket:
+                u = item.get("url")
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    merged.append(item)
+                    if len(merged) >= max_results:
+                        return merged
+    return merged[:max_results]
+
+
+def download(url, dest, headers=None, timeout=60, create_dirs=True):
+    """Stream-download a URL directly to dest file path."""
+    target = _resolve_path(dest)
+    if create_dirs:
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    req = urllib.request.Request(url, headers=dict(headers or {"User-Agent": "code-mode/3.0"}))
+    total = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(target, "wb") as fh:
+        for chunk in iter(lambda: resp.read(65536), b""):
+            fh.write(chunk)
+            total += len(chunk)
+        status = resp.getcode()
+    return {"path": target, "bytes": total, "status": status}
+
+
+def port_open(host="127.0.0.1", port=80, timeout=1.0):
+    """Return True if a TCP port is accepting connections."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def read_json(path, default=None):
+    """Read and parse a JSON file (returns default if file missing when default is provided)."""
+    target = _resolve_path(path)
+    if default is not None and not os.path.exists(target):
+        return default
+    with open(target, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def write_json(path, data, indent=2, create_dirs=True):
+    """Serialize data as formatted UTF-8 JSON and write to path."""
+    content = json.dumps(data, ensure_ascii=False, indent=indent) + "\n"
+    return write(path, content, create_dirs=create_dirs)
+
+
+def read_csv(path, delimiter=",", limit=None, encoding="utf-8"):
+    """Parse a CSV/TSV file into a list of dicts."""
+    target = _resolve_path(path)
+    rows = []
+    with open(target, "r", encoding=encoding, newline="") as fh:
+        reader = csv.DictReader(fh, delimiter=delimiter)
+        for row in reader:
+            rows.append(dict(row))
+            if limit is not None and len(rows) >= limit:
+                break
+    return rows
+
+
+def sqlite_query(db_path, sql, params=(), write=False):
+    """Execute SQL on a SQLite database (read-only by default; pass write=True for mutations)."""
+    target = _resolve_path(db_path)
+    if write:
+        conn = sqlite3.connect(target)
+    else:
+        uri = "file:" + urllib.parse.quote(target.replace("\\", "/")) + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        cur = conn.execute(sql, tuple(params))
+        if cur.description is not None:
+            return [dict(r) for r in cur.fetchall()]
+        if write:
+            conn.commit()
+        return {"rowcount": cur.rowcount}
+    finally:
+        conn.close()
+
+
 def parallel(*tasks, max_workers=8, return_exceptions=False):
     """Run zero-arg callables concurrently and return their results in order."""
     if not tasks:
@@ -919,20 +1417,45 @@ bg = BgManager()
 
 
 def build_toolkit(extra=None):
-    """Return the dictionary of built-in Code Mode tools injected into worker builtins."""
+    """Return the 42-tool standard dictionary exposed inside Code Mode py_exec builtins."""
     tools = {
         "read": read,
         "read_many": read_many,
+        "read_bytes": read_bytes,
+        "head": head,
+        "tail": tail,
+        "stat": stat,
+        "hash_file": hash_file,
+        "create_file": create_file,
         "write": write,
+        "write_bytes": write_bytes,
         "edit": edit,
         "multi_edit": multi_edit,
+        "diff": diff,
+        "mkdir": mkdir,
+        "cp": cp,
+        "mv": mv,
+        "rm": rm,
         "glob": glob,
         "grep": grep,
         "ls": ls,
         "tree": tree,
+        "find_symbols": find_symbols,
         "sh": sh,
         "sh_many": sh_many,
+        "which": which,
+        "env": env,
+        "pwd": pwd,
+        "cd": cd,
         "fetch": fetch,
+        "fetch_text": fetch_text,
+        "web_search": web_search,
+        "download": download,
+        "port_open": port_open,
+        "read_json": read_json,
+        "write_json": write_json,
+        "read_csv": read_csv,
+        "sqlite_query": sqlite_query,
         "parallel": parallel,
         "pmap": pmap,
         "bg": bg,

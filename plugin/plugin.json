@@ -1,5 +1,5 @@
 {
   "name": "code-mode",
-  "version": "2.0.0",
-  "description": "Code Mode for Antigravity: pre-warmed persistent Python REPL, built-in agent toolkit, and Cloudflare-style progressive MCP orchestration."
+  "version": "3.0.0",
+  "description": "Code Mode for Antigravity: pre-warmed persistent Python REPL, 42-tool built-in agent toolkit, and Cloudflare-style progressive MCP orchestration."
 }
