@@ -1,15 +1,5 @@
-# Code Mode (`py_exec`)
+# Code Mode (`ax_exec` + `py_exec`)
 
-- Batch multi-file reads, searches, multi-edits, shell commands, HTTP calls, and upstream MCP calls into **one `py_exec` call** (pass `cwd` on the first call) instead of multiple round-trips.
-- 42 built-in globals available immediately inside `py_exec` (no imports needed):
-  - Read & Inspect: `read`, `read_many`, `read_bytes`, `head`, `tail`, `stat`, `hash_file`
-  - Create, Edit & FS: `create_file`, `write`, `write_bytes`, `edit`, `multi_edit`, `diff`, `mkdir`, `cp`, `mv`, `rm`
-  - Search & Symbols: `glob`, `grep`, `ls`, `tree`, `find_symbols`
-  - Shell & Env: `sh`, `sh_many`, `which`, `env`, `pwd`, `cd`
-  - Web & Network: `fetch`, `fetch_text`, `web_search`, `download`, `port_open`
-  - Data & SQLite: `read_json`, `write_json`, `read_csv`, `sqlite_query`
-  - Concurrency & Background: `parallel`, `pmap`, `bg` (`bg.run`, `bg.status`, `bg.wait`, `bg.kill`)
-  - Upstream MCP (Cloudflare Code Mode): `mcp.servers()`, `mcp.search(query)`, `mcp.describe(server, tool)`, `mcp.call(server, tool, **kwargs)`, `mcp.parallel([...])`, `mcp.<server>.<tool>(**kwargs)`
-  - Reference: `tools_help()` or `tools_help("web_search")`
-- Filter and summarize data locally in Python; only `print()` concise metrics, diffs, or errors (stdout caps at 50,000 chars).
-- Call `py_reset` when switching tasks to clear session variables and worker background jobs (upstream MCP connections remain warm).
+- Prefer `ax_exec` (0-Python pure Axon AVX2 + `$prev`/`$0` chaining + direct `mcp_*`) for: `read`, `read_many` (`paths`/`paths_from`), `head`, `tail`, `stat`, `create_file`, `write`, `edit`, `multi_edit`, `diff`, `mkdir`, `cp`, `mv`, `rm`, `glob`, `grep`, `find_symbols`, `ls`, `tree`, `sh`, `fetch` (auto-cleans HTML), `mcp_servers`, `mcp_search`, `mcp_describe`, `mcp_call`, `mcp_reload`.
+- Use `py_exec` (lazy-warmed Python + 42 globals) for vars/loops/AST/`sqlite_query`/`read_csv`/`web_search`/`download`/`hash_file`/`parallel`/`pmap`/`bg`/`mcp.parallel`.
+- Batch ops in 1 call; summarize in code; `tools_help("name")` for signatures, `py_reset` when done.

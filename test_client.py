@@ -85,6 +85,12 @@ class _McpSession:
             raise RuntimeError("Server did not respond: %s" % self.proc.stderr.read())
         return json.loads(line)
 
+    def ax_exec(self, ops, cwd=None, max_output=24000):
+        args = {"ops": ops, "max_output": max_output}
+        if cwd is not None:
+            args["cwd"] = cwd
+        return self.rpc("tools/call", {"name": "ax_exec", "arguments": args})
+
     def py_exec(self, code, cwd=None, timeout=60):
         args = {"code": code, "timeout": timeout}
         if cwd is not None:
@@ -108,10 +114,46 @@ def test_core_repl():
 
         tools = [t["name"] for t in sess.rpc("tools/list")["result"]["tools"]]
         print("tools:", tools)
-        assert tools == ["py_exec", "py_reset"], tools
+        assert tools == ["ax_exec", "py_exec", "py_reset"], tools
 
-        # Give background prewarm a tiny moment, then benchmark first & warm calls
-        time.sleep(0.25)
+        # Pure Axon zero-Python cold call (no worker spawned yet)
+        t_ax0 = time.perf_counter()
+        ax1 = sess.ax_exec({"op": "stat", "path": "axon.toml"}, cwd=BASE)
+        ax_ms = (time.perf_counter() - t_ax0) * 1000
+        ax1_txt = ax1["result"]["content"][0]["text"]
+        print(f"ax_exec #1 cold ({ax_ms:.2f}ms):", ax1_txt)
+        assert ax1["result"]["isError"] is False and "file size=" in ax1_txt
+
+        # Batch native ops in pure Axon + $prev/$0 chaining + paths_from + find_symbols
+        with tempfile.TemporaryDirectory() as ax_tmp:
+            axb = sess.ax_exec([
+                {"op": "create_file", "path": "a.txt", "content": "one\ntwo\nthree\n"},
+                {"op": "edit", "path": "a.txt", "old": "two", "new": "TWO", "show_diff": True},
+                {"op": "multi_edit", "path": "a.txt", "edits": [{"old": "one", "new": "ONE"}, {"old": "three", "new": "THREE"}]},
+                {"op": "mkdir", "path": "sub"},
+                {"op": "cp", "src": "a.txt", "dst": "sub/b.txt"},
+                {"op": "mv", "src": "sub/b.txt", "dst": "sub/c.txt"},
+                {"op": "read", "path": "sub/c.txt", "numbered": True},
+                {"op": "diff", "a": "x\n", "b": "x\ny\n"},
+                {"op": "glob", "pattern": "**/*.txt"},
+                {"op": "read_many", "paths_from": "$prev"},
+                {"op": "create_file", "path": "mod_demo.py", "content": "def ax_sym_fn():\n    return 1\n\nclass AxSymCls:\n    pass\n"},
+                {"op": "find_symbols", "path": "mod_demo.py"},
+                {"op": "rm", "path": "sub", "recursive": True},
+                {"op": "grep", "pattern": "TWO", "path": ".", "files_only": True},
+                {"op": "ls", "path": "."},
+                {"op": "tree", "path": ".", "max_depth": 2},
+                {"op": "sh", "cmd": "echo ax_sh_ok"},
+                {"op": "create_file", "path": "chained.txt", "content": "got:$prev"},
+                {"op": "read", "path": "chained.txt"},
+            ], cwd=ax_tmp)
+            axb_txt = axb["result"]["content"][0]["text"]
+            assert axb["result"]["isError"] is False, axb_txt
+            assert "1: ONE" in axb_txt and "2: TWO" in axb_txt and "ax_sh_ok" in axb_txt, axb_txt
+            assert "got:ax_sh_ok" in axb_txt and "function ax_sym_fn" in axb_txt and "class AxSymCls" in axb_txt, axb_txt
+            assert "-- sub/c.txt --" in axb_txt, axb_txt
+
+        # Lazy Python worker startup + persistent REPL checks
         t0 = time.perf_counter()
         r1 = sess.py_exec("import os\nx = 41\nprint(os.getcwd())", cwd=BASE)
         first_ms = (time.perf_counter() - t0) * 1000
@@ -146,7 +188,7 @@ def test_core_repl():
         t_feat = r_feat["result"]["content"][0]["text"]
         assert r_feat["result"]["isError"] is False, t_feat[:300]
         assert "buf_ok" in t_feat
-        assert len(t_feat) <= 50100 and "[truncated " in t_feat and "L1099_" in t_feat.splitlines()[-2]
+        assert len(t_feat) <= 24100 and "[truncated " in t_feat and "L1099_" in t_feat.splitlines()[-2]
 
         r_val = sess.py_exec("x + 1")
         assert r_val["result"]["isError"] is False and "[value] 42" in r_val["result"]["content"][0]["text"], r_val
@@ -330,6 +372,9 @@ print(f"TOOLKIT_OK tools={{len(help_lines)}} sh_many_s={{par_elapsed:.3f}}")
                 print("toolkit:", out)
                 assert res["result"]["isError"] is False, out
                 assert "TOOLKIT_OK" in out
+                ax_html = sess.ax_exec({"op": "fetch", "url": f"http://127.0.0.1:{port}/page"})
+                ax_ht = ax_html["result"]["content"][0]["text"]
+                assert ax_html["result"]["isError"] is False and "Code Mode Page" in ax_ht and "Hello World" in ax_ht and "ignored" not in ax_ht, ax_ht
             finally:
                 sess.close()
     finally:
@@ -459,8 +504,27 @@ def test_cloudflare_mcp_hub():
             assert r1["result"]["isError"] is False, out1
             pid_before = out1.split("PID_BEFORE ")[1].split()[0]
 
-            # Upstream MCP server must stay warm across py_reset
+            t_par50 = time.perf_counter()
+            r_par50 = sess.py_exec(
+                "res = mcp.parallel([('mock-srv/add_numbers', {'a': i, 'b': 1}) for i in range(50)])\n"
+                "assert len(res) == 50 and res[49]['sum'] == 50\n"
+                "print('PAR_50_OK')\n"
+            )
+            par50_ms = (time.perf_counter() - t_par50) * 1000
+            assert r_par50["result"]["isError"] is False and "PAR_50_OK" in r_par50["result"]["content"][0]["text"], r_par50
+            print(f"mcp_parallel: BATCH_50_MS={par50_ms:.1f}")
+
+            # Upstream MCP server must stay warm across py_reset + test zero-Python ax_exec MCP 50-call batch!
             sess.py_reset()
+            t_axm0 = time.perf_counter()
+            r_axm = sess.ax_exec([{"op": "mcp_call", "server": "mock-srv", "tool": "add_numbers", "arguments": {"a": i, "b": 1}} for i in range(50)])
+            axm_ms = (time.perf_counter() - t_axm0) * 1000
+            out_axm = r_axm["result"]["content"][0]["text"]
+            assert r_axm["result"]["isError"] is False and f'"pid":{pid_before}' in out_axm.replace(" ", "") and '"sum":50' in out_axm.replace(" ", ""), out_axm[:400]
+            r_ax_srch = sess.ax_exec([{"op": "mcp_search", "query": "add"}, {"op": "mcp_describe", "target": "mock-srv/add_numbers"}])
+            assert r_ax_srch["result"]["isError"] is False and "mock-srv/add_numbers(a: int" in r_ax_srch["result"]["content"][0]["text"]
+            print(f"ax_exec_mcp: 50_CALLS_MS={axm_ms:.1f}")
+
             r2 = sess.py_exec("print('PID_AFTER', mcp.mock_srv.add_numbers(a=1)['pid'])")
             out2 = r2["result"]["content"][0]["text"]
             print("mcp_hub #2:", out2)

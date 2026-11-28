@@ -244,7 +244,7 @@ fn _hb_close_proc_idx(mut hub: HbHub, idx: i64) {
     if h_p != 0 {
         rc := ffi_call2(hub.api.f_wait, h_p, 0) & 0xFFFFFFFF
         if rc == 258 {
-            if pid > 0 { _ := os_exec(f"taskkill /F /T /PID {pid} > NUL 2>&1") }
+            if pid > 0 { _ := os_exec(f"cmd.exe /d /s /c taskkill /F /T /PID {pid} > NUL 2>&1") }
             _ := ffi_call2(hub.api.f_term, h_p, 1)
             _ := ffi_call2(hub.api.f_wait, h_p, 1000)
         }
@@ -451,23 +451,27 @@ fn _hb_idx_read_line_timeout(mut hub: HbHub, idx: i64, timeout_ms: i64) -> str !
         cap = ibuf_get(hub.proc_rb_cap, idx)
     )
     t_end := clock_ns() + timeout_ms * 1000000
-    avail_box := ffi_alloc(16)
-    nread_box := ffi_alloc(16)
-    av := ffi_alloc(64)
+    avail_box := hub.api.s_box1
+    nread_box := hub.api.s_box2
+    av := hub.api.s_av
+    chunk := hub.api.s_chunk
     mut out_s := ""
     mut got := false
     mut broken := false
     mut idle_spins := 0
 
     while true {
-        // Check buffered newline
         mut nl := -1
-        mut i := 0
-        while i < rb.len {
-            unsafe {
-                if ptr_read_u8(rb.ptr, i) == 10 { nl = i; break }
+        if rb.len >= 32 {
+            unsafe { nl = simd_find_byte(rb.ptr, rb.len, 10) }
+        } else {
+            mut i := 0
+            while i < rb.len {
+                unsafe {
+                    if ptr_read_u8(rb.ptr, i) == 10 { nl = i; break }
+                }
+                i += 1
             }
-            i += 1
         }
         if nl >= 0 {
             mut clean := nl
@@ -500,7 +504,6 @@ fn _hb_idx_read_line_timeout(mut hub: HbHub, idx: i64, timeout_ms: i64) -> str !
             if avail > 0 {
                 idle_spins = 0
                 to_read := if avail > 65536 { 65536 } else { avail }
-                chunk := ffi_alloc(to_read + 8)
                 ptr_write_i64(nread_box, 0, 0)
                 ptr_write_i64(av, 0, h_out)
                 ptr_write_i64(av, 1, chunk)
@@ -514,11 +517,10 @@ fn _hb_idx_read_line_timeout(mut hub: HbHub, idx: i64, timeout_ms: i64) -> str !
                 } else {
                     broken = true
                 }
-                ffi_free(chunk)
                 if broken { break }
-            } else if idle_spins < 500 {
+            } else if idle_spins < 3000 {
                 idle_spins += 1
-                if (idle_spins & 15) == 0 {
+                if (idle_spins & 31) == 0 {
                     sleep_ms(0)
                 } else {
                     cpu_pause()
@@ -529,9 +531,6 @@ fn _hb_idx_read_line_timeout(mut hub: HbHub, idx: i64, timeout_ms: i64) -> str !
         }
     }
 
-    ffi_free(av)
-    ffi_free(nread_box)
-    ffi_free(avail_box)
     ibuf_set(hub.proc_rb_ptr, idx, rb.ptr)
     ibuf_set(hub.proc_rb_len, idx, rb.len)
     ibuf_set(hub.proc_rb_cap, idx, rb.cap)
@@ -890,7 +889,6 @@ fn hb_format_signature(tool_json: str) -> str {
 }
 
 fn hb_format_description(srv_name: str, tool_json: str) -> str {
-    name := jx_obj_get_str(tool_json, "name")
     sig := hb_format_signature(tool_json)
     desc := jx_obj_get_str(tool_json, "description")
     schema := jx_obj_get_raw(tool_json, "inputSchema")
@@ -898,11 +896,10 @@ fn hb_format_description(srv_name: str, tool_json: str) -> str {
     req_raw := jx_obj_get_raw(schema, "required")
     mut req_list := if str_len(req_raw) >= 2 and str_byte(req_raw, 0) == 91 { jx_arr_items(req_raw) } else { svec_new(2, 16) }
 
-    mut out := db_new(1024)
+    mut out := db_new(512)
     db_push_str(mut out, f"{srv_name}.{sig}")
-    if str_len(desc) > 0 { db_push_str(mut out, f"\n  {desc}") }
+    if str_len(desc) > 0 { db_push_str(mut out, f"\n{desc}") }
     if str_len(props) >= 2 and str_byte(props, 0) == 123 {
-        db_push_str(mut out, "\nParameters:")
         mut pkeys := jx_obj_keys(props)
         pc := svec_len(pkeys)
         mut pi := 0
@@ -917,17 +914,23 @@ fn hb_format_description(srv_name: str, tool_json: str) -> str {
                 if str_eq(jx_unquote(svec_get(req_list, ri)), pname) { is_req = true; break }
                 ri += 1
             }
-            req_tag := if is_req { "required" } else { "optional" }
             def_raw := jx_obj_get_raw(pobj, "default")
-            def_info := if str_len(def_raw) > 0 { f", default={def_raw}" } else { "" }
             pdesc := jx_obj_get_str(pobj, "description")
-            db_push_str(mut out, f"\n  - {pname} ({ptype}, {req_tag}{def_info}): {pdesc}")
+            if is_req {
+                db_push_str(mut out, f"\n- {pname}: {ptype}")
+            } else if str_len(def_raw) > 0 {
+                db_push_str(mut out, f"\n- {pname}?: {ptype} = {def_raw}")
+            } else {
+                db_push_str(mut out, f"\n- {pname}?: {ptype}")
+            }
+            if str_len(pdesc) > 0 {
+                db_push_str(mut out, f" — {pdesc}")
+            }
             pi += 1
         }
         svec_free(move pkeys)
     }
     svec_free(move req_list)
-    db_push_str(mut out, f"\nExample: mcp.{hb_norm_name(srv_name)}.{hb_norm_name(name)}(...)")
     return db_take_str(move out)
 }
 
@@ -1193,7 +1196,7 @@ fn _hb_unwrap_to_json_field(res_json: str) -> str ! i64 {
 
     sc := jx_obj_get_raw(res_json, "structuredContent")
     if str_len(sc) > 0 and not str_eq(sc, "null") {
-        return ok(sc)
+        return ok(jx_minify(sc))
     }
 
     c_arr := jx_obj_get_raw(res_json, "content")
@@ -1215,7 +1218,7 @@ fn _hb_unwrap_to_json_field(res_json: str) -> str ! i64 {
             if p0 < str_len(txt) and (str_byte(txt, p0) == 123 or str_byte(txt, p0) == 91) {
                 end_p := jx_span_end(txt, p0)
                 if jx_skip_ws(txt, end_p) == str_len(txt) {
-                    return ok(str_slice(txt, p0, end_p))
+                    return ok(jx_minify(str_slice(txt, p0, end_p)))
                 }
             }
             mut jdb := db_new(str_len(txt) + 16)
@@ -1255,24 +1258,19 @@ fn hb_call_tool_raw(mut hub: HbHub, server: str, tool: str, args_json: str, time
     if idx < 0 { return err(-40) }
     tarr := _hb_tools_for_idx(mut hub, idx, false) or "[]"
     mut real_tool := tool
-    mut items := jx_arr_items(tarr)
-    ic := svec_len(items)
-    mut exact := false
-    mut i := 0
-    while i < ic {
-        if str_eq(jx_obj_get_str(svec_get(items, i), "name"), tool) { exact = true; break }
-        i += 1
-    }
-    if not exact {
+    // O(1) exact name fast-path avoids re-parsing all tool JSON schemas on every call
+    if str_find(tarr, f"\"name\":\"{tool}\"", 0) < 0 {
+        mut items := jx_arr_items(tarr)
+        ic := svec_len(items)
         nt := hb_norm_name(tool)
-        i = 0
+        mut i := 0
         while i < ic {
             tn := jx_obj_get_str(svec_get(items, i), "name")
-            if str_eq(hb_norm_name(tn), nt) { real_tool = tn; break }
+            if str_eq(tn, tool) or str_eq(hb_norm_name(tn), nt) { real_tool = tn; break }
             i += 1
         }
+        svec_free(move items)
     }
-    svec_free(move items)
 
     if not _hb_ensure_connected(mut hub, idx) { return err(-41) }
     mut pdb := db_new(str_len(real_tool) + str_len(args_json) + 64)
@@ -1293,8 +1291,7 @@ fn hb_call_tool_raw(mut hub: HbHub, server: str, tool: str, args_json: str, time
         return ok(f"__ISERR__:{str_slice(res, 8, str_len(res))}")
     }
     if ibuf_get(hub.srv_cached, idx) == 1 {
-        // Refresh cache if live tools exist
-        _ := _hb_fetch_all_tools(mut hub, idx) or ""
+        ibuf_set(hub.srv_cached, idx, 0)
     }
     return _hb_unwrap_to_json_field(res)
 }
@@ -1471,19 +1468,55 @@ fn _hb_bridge_dispatch(mut hub: HbHub, token: str, req_line: str) -> str {
             db_push_str(mut db, res)
             db_push_byte(mut db, 125)
         }
+    } else if str_eq(op, "batch") {
+        carr := jx_obj_get_raw(p, "calls")
+        mut items := jx_arr_items(carr)
+        ic := svec_len(items)
+        db_push_str(mut db, "{\"ok\":true,\"result\":[")
+        mut bi := 0
+        mut batch_err := ""
+        while bi < ic {
+            citem := svec_get(items, bi)
+            csrv := jx_obj_get_str(citem, "server")
+            ctl := jx_obj_get_str(citem, "tool")
+            cargs := jx_obj_get_raw(citem, "arguments")
+            cto := jx_obj_get_i64(citem, "timeout", 120)
+            cres := hb_call_tool_raw(mut hub, csrv, ctl, cargs, cto) or "__ERR_CALL__"
+            if str_eq(cres, "__ERR_CALL__") {
+                batch_err = f"Upstream MCP call failed: {csrv}/{ctl}"
+                break
+            } else if str_len(cres) >= 10 and str_eq(str_slice(cres, 0, 10), "__ISERR__:") {
+                batch_err = str_slice(cres, 10, str_len(cres))
+                break
+            }
+            jx_sep(mut db)
+            db_push_str(mut db, cres)
+            bi += 1
+        }
+        svec_free(move items)
+        if str_len(batch_err) > 0 {
+            db_free(move db)
+            mut edb := db_new(str_len(batch_err) + 64)
+            db_push_str(mut edb, "{\"ok\":false,\"error\":\"")
+            jx_push_escaped(mut edb, batch_err)
+            db_push_str(mut edb, "\"}")
+            return db_take_str(move edb)
+        }
+        db_push_str(mut db, "]}")
     } else {
         db_push_str(mut db, "{\"ok\":false,\"error\":\"Unknown bridge op\"}")
     }
     return db_take_str(move db)
 }
 
-fn hb_bridge_step(mut hub: HbHub, mut br: HbBridge, timeout_ms: i64) {
+fn hb_bridge_step(mut hub: HbHub, mut br: HbBridge, timeout_ms: i64) -> i64 {
     rfds := ibuf_new(64)
     n_ready := px_select_read(hub.api, br.ln.fd, br.client_fds, timeout_ms, rfds)
     if n_ready <= 0 {
         buf_free(move rfds)
-        return
+        return 0
     }
+    chunk := hub.api.s_chunk
     mut ri := 0
     while ri < n_ready {
         rfd := ibuf_get(rfds, ri)
@@ -1509,10 +1542,8 @@ fn hb_bridge_step(mut hub: HbHub, mut br: HbBridge, timeout_ms: i64) {
                 k += 1
             }
             if ci >= 0 {
-                chunk := ffi_alloc(65536)
                 rc := ffi_sext32(ffi_call4(br.ln.api.fn_recv, rfd, chunk, 65536, 0))
                 if rc <= 0 {
-                    ffi_free(chunk)
                     _hb_bridge_drop_client(mut br, ci)
                 } else {
                     mut rb := DynBuf(
@@ -1522,17 +1553,20 @@ fn hb_bridge_step(mut hub: HbHub, mut br: HbBridge, timeout_ms: i64) {
                     )
                     if rb.ptr == 0 { rb = db_new(4096) }
                     db_push_raw(mut rb, chunk, rc)
-                    ffi_free(chunk)
-                    // Process all complete '\n' lines in rb
+                    // Process all complete '\n' lines in rb via AVX2 newline scanner
                     mut dropped := false
                     while true {
                         mut nl := -1
-                        mut j := 0
-                        while j < rb.len {
-                            unsafe {
-                                if ptr_read_u8(rb.ptr, j) == 10 { nl = j; break }
+                        if rb.len >= 32 {
+                            unsafe { nl = simd_find_byte(rb.ptr, rb.len, 10) }
+                        } else {
+                            mut j := 0
+                            while j < rb.len {
+                                unsafe {
+                                    if ptr_read_u8(rb.ptr, j) == 10 { nl = j; break }
+                                }
+                                j += 1
                             }
-                            j += 1
                         }
                         if nl < 0 { break }
                         mut line_s := ""
@@ -1566,6 +1600,7 @@ fn hb_bridge_step(mut hub: HbHub, mut br: HbBridge, timeout_ms: i64) {
         ri += 1
     }
     buf_free(move rfds)
+    return n_ready
 }
 
 @test
@@ -1575,5 +1610,6 @@ fn test_hub_signatures_and_json() {
     assert(str_eq(sig, "add_numbers(a: int, b: int = 0)"))
     desc := hb_format_description("mock-srv", tj)
     assert(str_find(desc, "mock-srv.add_numbers(a: int, b: int = 0)", 0) >= 0)
-    assert(str_find(desc, "Example: mcp.mock_srv.add_numbers(...)", 0) >= 0)
+    assert(str_find(desc, "- a: int", 0) >= 0)
+    assert(str_find(desc, "- b?: int = 0", 0) >= 0)
 }

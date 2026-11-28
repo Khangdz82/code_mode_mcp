@@ -1,36 +1,37 @@
 # Code Mode for Antigravity
 
-A native **Axon v1.2.0** MCP stdio host (`code-mode.exe`) and pre-warmed persistent Python REPL (`py_exec` / `py_reset`) built around two ideas: **Cloudflare's Code Mode (Sept 2025)** for zero-bloat progressive MCP discovery, and **Claude Code's Code Mode** for batching multi-step agent workflows into a single execution turn.
+A native **Axon v1.2.1 (`-O3 --simd=avx2 --shield`)** MCP stdio host ([code-mode.exe](code-mode.exe)), **zero-Python native AVX2 executor (`ax_exec`)**, and **lazy-warmed persistent Python REPL (`py_exec` / `py_reset`)** implementing Cloudflare's Code Mode (progressive MCP discovery) + multi-step turn batching.
 
-Instead of exposing dozens of raw MCP schemas and paying an LLM round-trip per file read, grep, or shell command, the agent sees **2 tools** (`py_exec`, `py_reset`) and orchestrates files, shell commands, HTTP calls, and upstream MCP servers directly in code.
+Instead of bloating context with dozens of MCP schemas or spawning subprocesses per action, agents use **3 tools** (`ax_exec`, `py_exec`, `py_reset`): **`ax_exec`** runs file/edit/search/shell/HTTP/`mcp_*` pipelines 100% natively in Pure Axon (**2.47 ms cold**, **0 Python processes**), while **`py_exec`** provides a persistent Python 3.11 runtime with **42 built-in tools**.
 
 ## Architecture
 
 ```text
-AI Agent (Antigravity / Claude Code / Cursor)
-   │  MCP stdio (JSON-RPC 2.0, 2 tools: py_exec, py_reset)
+AI Agent (Antigravity / Claude Code / Cursor / Windsurf)
+   │  MCP stdio JSON-RPC 2.0 (ax_exec, py_exec, py_reset)
    ▼
-code-mode.exe  [100% Pure Axon v1.2.0, -O3 --shield]
-   ├── Win32 Pipe Orchestrator ──► worker.py (pre-warmed Python REPL)
-   │                                  ├── toolkit.py ──► core_ax/code_mode_core.dll (Axon SWAR)
-   │                                  └── mcp_client.py (keep-alive loopback TCP)
-   │                                         │
-   └── Native McpHub + Schema Cache ◄────────┘
+code-mode.exe  [100% Pure Axon v1.2.1, -O3 --simd=avx2 --shield]
+   ├── ax_exec (native_exec.ax) ──► Zero-Python AVX2 fs/grep/edit/sh/fetch + direct McpHub
+   ├── Win32 Pipe (lazy-spawn) ───► worker.py (persistent Python REPL, 42 built-ins)
+   │                                  ├── toolkit.py ──► core_ax/code_mode_core.dll (AVX2)
+   │                                  └── mcp_client.py (keep-alive TCP + batch frame)
+   └── Native McpHub + Schema Cache + JSON Minifier
           ├── Stdio Upstreams (persistent pipes, lazy-spawned)
           └── HTTP / HTTPS Upstreams (std::net + std::tls / SSE)
 ```
 
 ## Measured Performance
 
-Measured on Windows x64 (`axc 1.2.0 -O3 --shield`, Python 3.11):
+Measured on Windows x64 (`axc 1.2.1-selfhosted -O3 --simd=avx2 --shield`, Python 3.11):
 
 | Operation | Result |
 |---|---|
-| Warm `py_exec` round-trip | **0.4 ms** |
-| 50 sequential upstream MCP calls (keep-alive bridge) | **37.3 ms** (`~0.75 ms/call`) |
-| `mcp.search` / `mcp.describe` (disk schema cache hit) | **0** upstream processes spawned |
-| `grep` across repo (`**/*.ax`, Axon SWAR vs Python 8-thread) | **17.16 ms** vs 37.07 ms (**2.16x faster**) |
-| `read` tail slice (`119990..120000` on 7.8 MB file) | **5.72 ms** vs 19.57 ms (**3.42x faster**) |
+| Cold `ax_exec` first call (0 Python processes) | **1.57 ms** (vs `295.6 ms` pre-v3.1 Python cold boot) |
+| Lazy `py_exec #1` / warm `py_exec #2` | **138.9 ms** / **0.2 ms** |
+| `ax_exec` 50 MCP calls (0 Python/TCP) / `mcp.parallel` batch | **62.6 ms** / **63.7 ms** (vs `190.3 ms` sequential) |
+| `ax_exec` `grep` (`std/**/*.ax`, `fast_fs` AVX2 vs `tk_grep`) | **11.2 ms/round** (`55.9 ms` / 5x) vs `42.6 ms` (**3.8x faster**) |
+| Token overhead (`init` + `tools/list` + `AGENTS.md`) | **2,241 bytes** (down from `3,421 bytes`, **-34.5%**) |
+| Default output cap (`max_output`) | **24,000 chars** middle-truncated (head+tail, configurable) |
 
 ## Quick Start (Any AI Agent)
 
@@ -115,14 +116,14 @@ print({"hits": len(hits), "tests_ok": all(c.ok for c in checks), "mcp": len(resu
 ## Repository Layout
 
 ```text
-code-mode.exe             Compiled Axon v1.2.0 MCP host & CLI installer (win-x64)
+code-mode.exe             Compiled Axon v1.2.1 MCP host & CLI installer (win-x64, AVX2 + @shield)
 axon.toml / axon.lock     Axon project manifest & lockfile
-src_ax/                   Pure Axon host sources (main, hub, proc, jsonx, cli)
-core_ax/                  Axon native DLL core (code_mode_core.ax/.dll + ax_native.py)
+src_ax/                   Pure Axon host sources (main, hub, native_exec, fast_fs, proc, jsonx, cli)
+core_ax/                  Axon native AVX2 DLL core (code_mode_core.ax/.dll + ax_native.py)
 worker.py                 Minimal persistent Python REPL subprocess
-toolkit.py                Built-in agent toolkit + Axon DLL dispatch
-mcp_client.py             Thin worker-side proxy to Axon McpHub
-plugin/                   Antigravity plugin metadata & AGENTS.md rules
+toolkit.py                42-tool lazy-import built-in toolkit + Axon DLL dispatch
+mcp_client.py             Thin worker-side keep-alive + batch proxy to Axon McpHub
+plugin/                   Antigravity plugin metadata & compact AGENTS.md rules
 test_client.py            End-to-end integration test suite
 ```
 
@@ -131,12 +132,12 @@ test_client.py            End-to-end integration test suite
 ```powershell
 # Verify and build native Axon host
 axc check --json src_ax/main.ax
-axc test src_ax/hub.ax --shield
-axc build src_ax/main.ax -O3 --shield -o code-mode.exe
+axc test src_ax/hub.ax -O3 --simd=avx2 --shield
+axc build src_ax/main.ax -O3 --simd=avx2 --shield -o code-mode.exe
 
-# Build native Axon SWAR DLL core
+# Build native Axon AVX2 DLL core
 axc check --json core_ax/code_mode_core.ax
-axc build core_ax/code_mode_core.ax -O3 --shared --shield -o core_ax/code_mode_core.dll
+axc build core_ax/code_mode_core.ax -O3 --shared --simd=avx2 --shield -o core_ax/code_mode_core.dll
 
 # Run full end-to-end tests (without writing __pycache__)
 python -B -u test_client.py

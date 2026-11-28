@@ -3,30 +3,28 @@
 """Zero-dependency built-in agent toolkit exposed inside Code Mode py_exec."""
 import ast
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import csv
-from dataclasses import dataclass, field
-import difflib
-import hashlib
-from html.parser import HTMLParser
-import inspect
 import itertools
 import json
 import os
 import re
-import shutil
-import signal
-import socket
-import sqlite3
-import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 
-from core_ax.ax_native import AXON_ACTIVE, ax_grep_literal, ax_read_slice, ax_walk_files
+from core_ax.ax_native import AXON_ACTIVE, ax_grep_literal, ax_head_tail, ax_read_slice, ax_walk_files
+
+_POOL = None
+_POOL_LOCK = threading.Lock()
+
+
+def _get_pool():
+    global _POOL
+    if _POOL is None:
+        with _POOL_LOCK:
+            if _POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+                _POOL = ThreadPoolExecutor(max_workers=8)
+    return _POOL
 
 _REGEX_META = frozenset(r"\.^$+?{}[]|()")
 
@@ -206,16 +204,9 @@ def read_many(paths, max_workers=8, on_error="raise", **kwargs):
     if len(path_list) <= 3:
         return {p: _one(p) for p in path_list}
 
-    results = {}
-    workers = max(1, min(max_workers, len(path_list)))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        future_map = {pool.submit(_one, p): p for p in path_list}
-        ordered = {}
-        for fut in as_completed(future_map):
-            ordered[future_map[fut]] = fut.result()
-        for p in path_list:
-            results[p] = ordered[p]
-    return results
+    pool = _get_pool()
+    vals = list(pool.map(_one, path_list))
+    return dict(zip(path_list, vals))
 
 
 def read_bytes(path, offset=0, length=None):
@@ -235,7 +226,18 @@ def head(path, n=50, encoding="utf-8", errors="replace"):
     """Read the first n lines of a text file."""
     if n < 0:
         raise ValueError("n must be >= 0")
+    if n == 0:
+        return ""
     target = _resolve_path(path)
+    if (
+        AXON_ACTIVE
+        and encoding.lower().replace("_", "-") == "utf-8"
+        and errors == "replace"
+        and os.path.isfile(target)
+    ):
+        text = ax_head_tail(target, n=n, tail_mode=False)
+        if text is not None:
+            return text
     with open(target, "r", encoding=encoding, errors=errors) as fh:
         return "".join(itertools.islice(fh, n))
 
@@ -247,6 +249,19 @@ def tail(path, n=50, encoding="utf-8", errors="replace"):
     if n == 0:
         return ""
     target = _resolve_path(path)
+    if (
+        AXON_ACTIVE
+        and encoding.lower().replace("_", "-") == "utf-8"
+        and errors == "replace"
+        and os.path.isfile(target)
+    ):
+        try:
+            if os.path.getsize(target) <= 134217728:
+                text = ax_head_tail(target, n=n, tail_mode=True)
+                if text is not None:
+                    return text
+        except OSError:
+            pass
     with open(target, "r", encoding=encoding, errors=errors) as fh:
         return "".join(deque(fh, maxlen=n))
 
@@ -271,6 +286,7 @@ def stat(path):
 
 def hash_file(path, algo="sha256"):
     """Compute hex cryptographic digest of a file (sha256, sha1, md5, blake2b, etc.)."""
+    import hashlib
     target = _resolve_path(path)
     h = hashlib.new(algo)
     with open(target, "rb") as fh:
@@ -349,6 +365,7 @@ def edit(path, old, new, replace_all=False, expected_count=None, show_diff=False
         fh.write(after)
     result = {"path": target, "replacements": replacements}
     if show_diff:
+        import difflib
         result["diff"] = "".join(
             difflib.unified_diff(
                 before.splitlines(keepends=True),
@@ -383,6 +400,7 @@ def multi_edit(path, edits, show_diff=False, encoding="utf-8"):
         fh.write(cur)
     result = {"path": target, "edits": len(edits), "replacements": total_replacements}
     if show_diff:
+        import difflib
         result["diff"] = "".join(
             difflib.unified_diff(
                 before.splitlines(keepends=True),
@@ -396,6 +414,7 @@ def multi_edit(path, edits, show_diff=False, encoding="utf-8"):
 
 def diff(a, b, from_file="a", to_file="b", files=False, context=3):
     """Return a unified diff between two strings (or two file paths when files=True)."""
+    import difflib
     if files:
         from_file = a if from_file == "a" else from_file
         to_file = b if to_file == "b" else to_file
@@ -421,6 +440,7 @@ def mkdir(path, exist_ok=True):
 
 def cp(src, dst, overwrite=True):
     """Copy a file or directory to dst."""
+    import shutil
     src_p = _resolve_path(src)
     dst_p = _resolve_path(dst)
     if os.path.isdir(src_p):
@@ -437,6 +457,7 @@ def cp(src, dst, overwrite=True):
 
 def mv(src, dst):
     """Move or rename a file or directory."""
+    import shutil
     src_p = _resolve_path(src)
     dst_p = _resolve_path(dst)
     parent = os.path.dirname(dst_p)
@@ -448,6 +469,7 @@ def mv(src, dst):
 
 def rm(path, recursive=False, missing_ok=True):
     """Delete a file or directory (requires recursive=True for directories)."""
+    import shutil
     target = _resolve_path(path)
     if not os.path.exists(target) and not os.path.islink(target):
         if missing_ok:
@@ -521,11 +543,14 @@ class GrepResults(list):
                 seen.append(f)
         return seen
 
-    def format(self, max_lines=100):
+    def format(self, max_lines=100, max_line_chars=280):
         lines = []
         for m in self[:max_lines]:
             if isinstance(m, dict):
-                lines.append(f"{m['file']}:{m['line']}: {m['text']}")
+                txt = m["text"]
+                if max_line_chars and len(txt) > max_line_chars:
+                    txt = txt[:max_line_chars] + f" ... [+{len(txt) - max_line_chars} chars]"
+                lines.append(f"{m['file']}:{m['line']}: {txt}")
             else:
                 lines.append(str(m))
         if len(self) > max_lines:
@@ -637,21 +662,39 @@ def grep(
                     return out
         return out
 
-    workers = min(8, os.cpu_count() or 4, len(candidates))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for hits in pool.map(lambda c: _scan_file_for_grep(c[0], c[1], rx, context, files_only), candidates):
-            for item in hits:
-                out.append(item)
-                if len(out) >= max_results:
-                    return out
+    pool = _get_pool()
+    for hits in pool.map(lambda c: _scan_file_for_grep(c[0], c[1], rx, context, files_only), candidates):
+        for item in hits:
+            out.append(item)
+            if len(out) >= max_results:
+                return out
     return out
+
+
+class LsResults(list):
+    """List of directory entry dicts with a token-compact string summary."""
+
+    def format(self, max_lines=200):
+        lines = []
+        for entry in self[:max_lines]:
+            if entry.get("type") == "dir":
+                lines.append(f"{entry['path']}/")
+            else:
+                sz = entry.get("size")
+                lines.append(f"{entry['path']} ({sz}B)" if sz is not None else entry["path"])
+        if len(self) > max_lines:
+            lines.append(f"... [{len(self) - max_lines} more]")
+        return "\n".join(lines)
+
+    def __str__(self):
+        return self.format()
 
 
 def ls(path=".", depth=1, include_hidden=False, ignore=DEFAULT_IGNORES, limit=500):
     """List directory entries up to given depth while skipping ignored folders."""
     base = _resolve_path(path)
     ignores = _normalize_ignores(ignore)
-    results = []
+    results = LsResults()
 
     def _visit(cur_dir, rel_prefix, cur_depth):
         if len(results) >= limit:
@@ -737,14 +780,14 @@ def tree(path=".", max_depth=3, include_hidden=False, ignore=DEFAULT_IGNORES, li
     return "\n".join(lines)
 
 
-@dataclass
 class ShellResult:
-    cmd: object
-    returncode: int
-    stdout: str
-    stderr: str
-    duration_ms: float
-    timed_out: bool = False
+    def __init__(self, cmd, returncode, stdout, stderr, duration_ms, timed_out=False):
+        self.cmd = cmd
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.duration_ms = duration_ms
+        self.timed_out = timed_out
 
     @property
     def ok(self):
@@ -781,6 +824,7 @@ def _kill_process_tree(proc):
         return
     try:
         if _IS_WIN:
+            import subprocess
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 stdin=subprocess.DEVNULL,
@@ -789,6 +833,7 @@ def _kill_process_tree(proc):
                 timeout=5,
             )
         else:
+            import signal
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     except Exception:
         try:
@@ -798,6 +843,7 @@ def _kill_process_tree(proc):
 
 
 def _popen_kwargs(cwd, env, shell):
+    import subprocess
     proc_env = os.environ.copy()
     proc_env["PYTHONUTF8"] = "1"
     if env:
@@ -822,6 +868,7 @@ def _popen_kwargs(cwd, env, shell):
 
 def sh(cmd, cwd=None, timeout=60, env=None, check=False, shell=None):
     """Run a shell command with UTF-8 output and safe process-tree timeout cleanup."""
+    import subprocess
     use_shell = isinstance(cmd, str) if shell is None else bool(shell)
     t0 = time.perf_counter()
     proc = subprocess.Popen(cmd, **_popen_kwargs(cwd, env, use_shell))
@@ -854,18 +901,17 @@ def sh_many(cmds, cwd=None, timeout=60, env=None, max_workers=8):
         return []
     if len(cmd_list) == 1:
         return [sh(cmd_list[0], cwd=cwd, timeout=timeout, env=env)]
-    workers = max(1, min(max_workers, len(cmd_list)))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(lambda c: sh(c, cwd=cwd, timeout=timeout, env=env), cmd_list))
+    pool = _get_pool()
+    return list(pool.map(lambda c: sh(c, cwd=cwd, timeout=timeout, env=env), cmd_list))
 
 
-@dataclass
 class FetchResult:
-    url: str
-    status: int
-    headers: dict
-    body: bytes
-    duration_ms: float
+    def __init__(self, url, status, headers, body, duration_ms):
+        self.url = url
+        self.status = status
+        self.headers = headers
+        self.body = body
+        self.duration_ms = duration_ms
 
     @property
     def ok(self):
@@ -884,6 +930,9 @@ class FetchResult:
 
 def fetch(url, method="GET", headers=None, params=None, json_body=None, data=None, timeout=30):
     """Perform an HTTP request using stdlib urllib (handles JSON payloads and error bodies cleanly)."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
     target = url
     if params:
         sep = "&" if "?" in target else "?"
@@ -972,6 +1021,7 @@ def find_symbols(path=".", kind=None, limit=300):
 
 def which(cmd):
     """Locate an executable on PATH (shutil.which wrapper)."""
+    import shutil
     return shutil.which(cmd)
 
 
@@ -994,53 +1044,64 @@ def cd(path):
     return os.getcwd()
 
 
-class _HtmlTextParser(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
-        self._in_title = False
-        self.title = []
-        self.chunks = []
-        self.links = []
-        self._cur_href = None
-        self._cur_link_txt = []
+_HTML_PARSER_CLS = None
 
-    def handle_starttag(self, tag, attrs):
-        t = tag.lower()
-        if t in ("script", "style", "noscript", "svg"):
-            self._skip_depth += 1
-        elif t == "title":
-            self._in_title = True
-        elif t == "a":
-            for k, v in attrs:
-                if k.lower() == "href" and v:
-                    self._cur_href = v
+
+def _new_html_parser():
+    global _HTML_PARSER_CLS
+    if _HTML_PARSER_CLS is None:
+        from html.parser import HTMLParser
+
+        class _HtmlTextParser(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self._skip_depth = 0
+                self._in_title = False
+                self.title = []
+                self.chunks = []
+                self.links = []
+                self._cur_href = None
+                self._cur_link_txt = []
+
+            def handle_starttag(self, tag, attrs):
+                t = tag.lower()
+                if t in ("script", "style", "noscript", "svg"):
+                    self._skip_depth += 1
+                elif t == "title":
+                    self._in_title = True
+                elif t == "a":
+                    for k, v in attrs:
+                        if k.lower() == "href" and v:
+                            self._cur_href = v
+                            self._cur_link_txt = []
+                            break
+                elif t in ("p", "br", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"):
+                    self.chunks.append("\n")
+
+            def handle_endtag(self, tag):
+                t = tag.lower()
+                if t in ("script", "style", "noscript", "svg") and self._skip_depth > 0:
+                    self._skip_depth -= 1
+                elif t == "title":
+                    self._in_title = False
+                elif t == "a" and self._cur_href is not None:
+                    label = " ".join("".join(self._cur_link_txt).split())
+                    if self._cur_href.startswith(("http://", "https://")):
+                        self.links.append({"text": label, "url": self._cur_href})
+                    self._cur_href = None
                     self._cur_link_txt = []
-                    break
-        elif t in ("p", "br", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"):
-            self.chunks.append("\n")
 
-    def handle_endtag(self, tag):
-        t = tag.lower()
-        if t in ("script", "style", "noscript", "svg") and self._skip_depth > 0:
-            self._skip_depth -= 1
-        elif t == "title":
-            self._in_title = False
-        elif t == "a" and self._cur_href is not None:
-            label = " ".join("".join(self._cur_link_txt).split())
-            if self._cur_href.startswith(("http://", "https://")):
-                self.links.append({"text": label, "url": self._cur_href})
-            self._cur_href = None
-            self._cur_link_txt = []
+            def handle_data(self, data):
+                if self._skip_depth > 0:
+                    return
+                if self._in_title:
+                    self.title.append(data)
+                if self._cur_href is not None:
+                    self._cur_link_txt.append(data)
+                self.chunks.append(data)
 
-    def handle_data(self, data):
-        if self._skip_depth > 0:
-            return
-        if self._in_title:
-            self.title.append(data)
-        if self._cur_href is not None:
-            self._cur_link_txt.append(data)
-        self.chunks.append(data)
+        _HTML_PARSER_CLS = _HtmlTextParser
+    return _HTML_PARSER_CLS()
 
 
 def fetch_text(url, headers=None, timeout=30, max_chars=50000):
@@ -1052,7 +1113,7 @@ def fetch_text(url, headers=None, timeout=30, max_chars=50000):
     ctype = (res.headers.get("Content-Type") or "").lower()
     raw_text = res.text
     if "html" in ctype or "<html" in raw_text[:512].lower():
-        parser = _HtmlTextParser()
+        parser = _new_html_parser()
         parser.feed(raw_text)
         parser.close()
         lines = [" ".join(ln.split()) for ln in "".join(parser.chunks).splitlines()]
@@ -1104,6 +1165,7 @@ def _search_ddg_instant(query, limit, timeout):
 
 
 def _search_wikipedia(query, limit, timeout):
+    import urllib.parse
     res = fetch(
         "https://en.wikipedia.org/w/api.php",
         params={"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": str(limit)},
@@ -1180,6 +1242,7 @@ def web_search(query, max_results=8, timeout=20, provider="auto"):
 
 def download(url, dest, headers=None, timeout=60, create_dirs=True):
     """Stream-download a URL directly to dest file path."""
+    import urllib.request
     target = _resolve_path(dest)
     if create_dirs:
         parent = os.path.dirname(target)
@@ -1197,6 +1260,7 @@ def download(url, dest, headers=None, timeout=60, create_dirs=True):
 
 def port_open(host="127.0.0.1", port=80, timeout=1.0):
     """Return True if a TCP port is accepting connections."""
+    import socket
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
             return True
@@ -1221,6 +1285,7 @@ def write_json(path, data, indent=2, create_dirs=True):
 
 def read_csv(path, delimiter=",", limit=None, encoding="utf-8"):
     """Parse a CSV/TSV file into a list of dicts."""
+    import csv
     target = _resolve_path(path)
     rows = []
     with open(target, "r", encoding=encoding, newline="") as fh:
@@ -1234,6 +1299,8 @@ def read_csv(path, delimiter=",", limit=None, encoding="utf-8"):
 
 def sqlite_query(db_path, sql, params=(), write=False):
     """Execute SQL on a SQLite database (read-only by default; pass write=True for mutations)."""
+    import sqlite3
+    import urllib.parse
     target = _resolve_path(db_path)
     if write:
         conn = sqlite3.connect(target)
@@ -1263,18 +1330,18 @@ def parallel(*tasks, max_workers=8, return_exceptions=False):
             if return_exceptions:
                 return [exc]
             raise
-    workers = max(1, min(max_workers, len(tasks)))
+    from concurrent.futures import as_completed
+    pool = _get_pool()
     results = [None] * len(tasks)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        future_map = {pool.submit(fn): idx for idx, fn in enumerate(tasks)}
-        for fut in as_completed(future_map):
-            idx = future_map[fut]
-            try:
-                results[idx] = fut.result()
-            except Exception as exc:
-                if not return_exceptions:
-                    raise
-                results[idx] = exc
+    future_map = {pool.submit(fn): idx for idx, fn in enumerate(tasks)}
+    for fut in as_completed(future_map):
+        idx = future_map[fut]
+        try:
+            results[idx] = fut.result()
+        except Exception as exc:
+            if not return_exceptions:
+                raise
+            results[idx] = exc
     return results
 
 
@@ -1285,26 +1352,25 @@ def pmap(fn, items, max_workers=8):
         return []
     if len(item_list) == 1:
         return [fn(item_list[0])]
-    workers = max(1, min(max_workers, len(item_list)))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(fn, item_list))
+    pool = _get_pool()
+    return list(pool.map(fn, item_list))
 
 
-@dataclass
 class _BgJob:
-    job_id: str
-    name: str
-    kind: str
-    started_at: float
-    proc: object = None
-    thread: object = None
-    done: bool = False
-    returncode: object = None
-    result: object = None
-    error: object = None
-    output_lines: list = field(default_factory=list)
-    lock: threading.Lock = field(default_factory=threading.Lock)
-    done_event: threading.Event = field(default_factory=threading.Event)
+    def __init__(self, job_id, name, kind, started_at, proc=None):
+        self.job_id = job_id
+        self.name = name
+        self.kind = kind
+        self.started_at = started_at
+        self.proc = proc
+        self.thread = None
+        self.done = False
+        self.returncode = None
+        self.result = None
+        self.error = None
+        self.output_lines = []
+        self.lock = threading.Lock()
+        self.done_event = threading.Event()
 
 
 class BgManager:
@@ -1320,6 +1386,10 @@ class BgManager:
         with self._lock:
             self._seq += 1
             job_id = f"bg-{self._seq}"
+            if len(self._jobs) >= 64:
+                done_ids = [k for k, v in self._jobs.items() if v.done]
+                for old_id in done_ids[: len(done_ids) // 2 + 1]:
+                    del self._jobs[old_id]
         if callable(target):
             job = _BgJob(job_id=job_id, name=name or getattr(target, "__name__", job_id), kind="callable", started_at=time.time())
             with self._lock:
@@ -1339,6 +1409,7 @@ class BgManager:
             t.start()
             return job_id
 
+        import subprocess
         use_shell = isinstance(target, str) if shell is None else bool(shell)
         kwargs = _popen_kwargs(cwd, env, use_shell)
         kwargs["stderr"] = subprocess.STDOUT
@@ -1465,6 +1536,7 @@ def build_toolkit(extra=None):
 
     def tools_help(name=None):
         """Return compact signatures and descriptions for built-in Code Mode tools."""
+        import inspect
         if name:
             obj = tools.get(name)
             if obj is None:

@@ -110,11 +110,8 @@ fn db_to_str(db: DynBuf) -> str {
     if db.len <= 0 or db.ptr == 0 { return "" }
     unsafe {
         b := buf_new(db.len + 4)
-        mut i := 0
-        while i < db.len {
-            buf_push(b, ptr_read_u8(db.ptr, i))
-            i += 1
-        }
+        mem_copy((b as i64) + 16, db.ptr, db.len)
+        ptr_write_i64(b as i64, 0, db.len)
         return buf_to_owned_str(move b)
     }
 }
@@ -142,26 +139,39 @@ fn jx_push_escaped(mut db: DynBuf, s: str) {
     n := str_len(s)
     if n <= 0 { return }
     db_reserve(mut db, n + 16)
-    mut i := 0
-    while i < n {
-        c := str_byte(s, i)
-        if c == 34 { db_push_str(mut db, "\\\"") }
-        else if c == 92 { db_push_str(mut db, "\\\\") }
-        else if c == 8 { db_push_str(mut db, "\\b") }
-        else if c == 12 { db_push_str(mut db, "\\f") }
-        else if c == 10 { db_push_str(mut db, "\\n") }
-        else if c == 13 { db_push_str(mut db, "\\r") }
-        else if c == 9 { db_push_str(mut db, "\\t") }
-        else if c < 32 {
-            db_push_str(mut db, "\\u00")
-            hi := (c >> 4) & 15
-            lo := c & 15
-            db_push_byte(mut db, if hi < 10 { 48 + hi } else { 87 + hi })
-            db_push_byte(mut db, if lo < 10 { 48 + lo } else { 87 + lo })
-        } else {
-            db_push_byte(mut db, c)
+    unsafe {
+        sp := s as i64
+        mut i := 0
+        mut span_start := 0
+        while i < n {
+            c := ptr_read_u8(sp, i)
+            if c >= 32 and c != 34 and c != 92 {
+                i += 1
+                continue
+            }
+            if i > span_start {
+                db_push_raw(mut db, sp + span_start, i - span_start)
+            }
+            if c == 34 { db_push_str(mut db, "\\\"") }
+            else if c == 92 { db_push_str(mut db, "\\\\") }
+            else if c == 8 { db_push_str(mut db, "\\b") }
+            else if c == 12 { db_push_str(mut db, "\\f") }
+            else if c == 10 { db_push_str(mut db, "\\n") }
+            else if c == 13 { db_push_str(mut db, "\\r") }
+            else if c == 9 { db_push_str(mut db, "\\t") }
+            else {
+                db_push_str(mut db, "\\u00")
+                hi := (c >> 4) & 15
+                lo := c & 15
+                db_push_byte(mut db, if hi < 10 { 48 + hi } else { 87 + hi })
+                db_push_byte(mut db, if lo < 10 { 48 + lo } else { 87 + lo })
+            }
+            i += 1
+            span_start = i
         }
-        i += 1
+        if n > span_start {
+            db_push_raw(mut db, sp + span_start, n - span_start)
+        }
     }
 }
 
@@ -225,14 +235,31 @@ fn jx_skip_ws(doc: str, pos: i64) -> i64 {
 fn jx_skip_str(doc: str, q_start: i64) -> i64 {
     n := str_len(doc)
     mut i := q_start + 1
-    while i < n {
-        b := str_byte(doc, i)
-        if b == 92 {
-            i += 2
-        } else if b == 34 {
-            return i + 1
-        } else {
-            i += 1
+    unsafe {
+        dp := doc as i64
+        while i + 32 <= n {
+            m := simd_eq_mask32(dp + i, 34) | simd_eq_mask32(dp + i, 92)
+            if m == 0 {
+                i += 32
+                continue
+            }
+            i += ctz64(m)
+            b := ptr_read_u8(dp, i)
+            if b == 92 {
+                i += 2
+            } else {
+                return i + 1
+            }
+        }
+        while i < n {
+            b := ptr_read_u8(dp, i)
+            if b == 92 {
+                i += 2
+            } else if b == 34 {
+                return i + 1
+            } else {
+                i += 1
+            }
         }
     }
     return n
@@ -523,6 +550,41 @@ fn jx_truncate_utf8(text: str, limit: i64 = 50000) -> str {
     return db_take_str(move db)
 }
 
+// Compact JSON minifier: strips inter-token whitespace outside string literals cleanly.
+fn jx_minify(raw: str) -> str {
+    n := str_len(raw)
+    if n <= 2 { return raw }
+    mut db := db_new(n + 8)
+    mut i := 0
+    unsafe {
+        sp := raw as i64
+        mut span_start := 0
+        while i < n {
+            b := ptr_read_u8(sp, i)
+            if b == 34 {
+                end_s := jx_skip_str(raw, i)
+                i = end_s
+            } else if b == 32 or b == 9 or b == 10 or b == 13 {
+                if i > span_start {
+                    db_push_raw(mut db, sp + span_start, i - span_start)
+                }
+                i += 1
+                while i < n {
+                    w := ptr_read_u8(sp, i)
+                    if w == 32 or w == 9 or w == 10 or w == 13 { i += 1 } else { break }
+                }
+                span_start = i
+            } else {
+                i += 1
+            }
+        }
+        if n > span_start {
+            db_push_raw(mut db, sp + span_start, n - span_start)
+        }
+    }
+    return db_take_str(move db)
+}
+
 @test
 fn test_jsonx_roundtrip() {
     doc := "{\"a\":\"xin ch\\u00e0o\\n\",\"b\":{\"x\":123},\"c\":[1,\"two\",true]}"
@@ -534,4 +596,5 @@ fn test_jsonx_roundtrip() {
     svec_free(move items)
     trunc := jx_truncate_utf8("line1\nline2\nline3\nline4\n", 14)
     assert(str_find(trunc, "... [truncated ", 0) >= 0)
+    assert(str_eq(jx_minify("{\n  \"k\": \"a  b\",\n  \"n\": 1\n}"), "{\"k\":\"a  b\",\"n\":1}"))
 }

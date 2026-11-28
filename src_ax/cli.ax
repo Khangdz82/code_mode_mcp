@@ -23,7 +23,7 @@ fn _cl_build_entry_json(self_exe: str, with_eager: bool) -> str {
     jx_kv_str(mut db, "command", self_exe)
     jx_kv_raw(mut db, "args", "[]")
     if with_eager {
-        jx_kv_raw(mut db, "tools", "{\"py_exec\":{\"eager\":true}}")
+        jx_kv_raw(mut db, "tools", "{\"ax_exec\":{\"eager\":true},\"py_exec\":{\"eager\":true}}")
     }
     db_push_byte(mut db, 125)
     return db_take_str(move db)
@@ -34,7 +34,7 @@ fn _cl_pretty_snippet(self_exe: str, with_eager: bool) -> str {
     db_push_str(mut db, "{\n  \"mcpServers\": {\n    \"code-mode\": {\n      \"command\": \"")
     jx_push_escaped(mut db, self_exe)
     if with_eager {
-        db_push_str(mut db, "\",\n      \"args\": [],\n      \"tools\": {\n        \"py_exec\": {\n          \"eager\": true\n        }\n      }\n    }\n  }\n}")
+        db_push_str(mut db, "\",\n      \"args\": [],\n      \"tools\": {\n        \"ax_exec\": {\"eager\": true},\n        \"py_exec\": {\"eager\": true}\n      }\n    }\n  }\n}")
     } else {
         db_push_str(mut db, "\",\n      \"args\": []\n    }\n  }\n}")
     }

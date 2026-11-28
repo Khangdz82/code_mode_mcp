@@ -29,6 +29,9 @@ def _load_core():
         lib.ax_scan.restype = ctypes.c_int64
         lib.ax_read_slice.argtypes = [ctypes.c_int64]
         lib.ax_read_slice.restype = ctypes.c_int64
+        if hasattr(lib, "ax_head_tail"):
+            lib.ax_head_tail.argtypes = [ctypes.c_int64]
+            lib.ax_head_tail.restype = ctypes.c_int64
         return lib
     except OSError:
         return None
@@ -123,6 +126,38 @@ def ax_read_slice(path, start_line=1, end_line=0, numbered=False):
     rc = _LIB.ax_read_slice(ctypes.addressof(args))
     res_ptr = args[5]
     res_len = args[6]
+    if rc != 0:
+        if res_ptr:
+            _LIB.ax_free_mem(res_ptr)
+        return None
+    try:
+        raw = ctypes.string_at(res_ptr, res_len) if (res_ptr and res_len > 0) else b""
+    finally:
+        if res_ptr:
+            _LIB.ax_free_mem(res_ptr)
+    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def ax_head_tail(path, n=50, tail_mode=False):
+    """Read first/last n lines via native Axon AVX2 kernel."""
+    if _LIB is None or not hasattr(_LIB, "ax_head_tail"):
+        return None
+    if n <= 0:
+        return ""
+    path_bytes = path.encode("utf-8")
+    pbuf = ctypes.create_string_buffer(path_bytes)
+    args = (ctypes.c_int64 * 7)(
+        ctypes.addressof(pbuf),
+        len(path_bytes),
+        int(n),
+        1 if tail_mode else 0,
+        0,
+        0,
+        0,
+    )
+    rc = _LIB.ax_head_tail(ctypes.addressof(args))
+    res_ptr = args[4]
+    res_len = args[5]
     if rc != 0:
         if res_ptr:
             _LIB.ax_free_mem(res_ptr)

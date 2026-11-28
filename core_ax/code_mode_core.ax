@@ -1,9 +1,10 @@
 // Code Mode Native Core (`core_ax/code_mode_core.ax`)
-// Compiled with `axc build --shared --shield` into native x64 PE DLL.
-// Exports C-ABI kernels for fast UTF-16 Win32 traversal, SWAR literal grep, and SWAR file line-slicing.
+// Compiled with `axc build --shared --simd=avx2 --shield` into native x64 PE DLL.
+// Exports C-ABI AVX2/SWAR kernels for Win32 UTF-16 traversal, literal grep, line-slicing, and head/tail.
 
 use std::ffi
 use std::ds
+use std::simd_str
 
 struct OutBuf {
     ptr: i64
@@ -44,11 +45,7 @@ unsafe fn _ob_push_str(mut ob: OutBuf, s: str) {
     n := str_len(s)
     if n <= 0 { return }
     _ob_reserve(mut ob, n)
-    mut i := 0
-    while i < n {
-        ptr_write_u8(ob.ptr, ob.len + i, str_byte(s, i))
-        i += 1
-    }
+    mem_copy(ob.ptr + ob.len, c_str_ptr(s), n)
     ob.len = ob.len + n
 }
 
@@ -143,24 +140,15 @@ fn _tolower(b: i64) -> i64 {
 }
 
 unsafe fn _find_byte_swar(buf: i64, n: i64, start: i64, target: i64) -> i64 {
-    ones := 0x0101010101010101
-    highs := -9187201950435737472
-    bmask := (target & 255) *% ones
-    mut i := start
-    while i + 8 <= n {
-        w := ptr_read_i64(buf + i, 0)
-        x := w ^ bmask
-        if ((x -% ones) & (x ^ -1) & highs) != 0 {
-            mut k := 0
-            while k < 8 {
-                if ptr_read_u8(buf, i + k) == target { return i + k }
-                k += 1
-            }
-        }
-        i += 8
+    if start >= n { return -1 }
+    if n - start >= 32 {
+        r := simd_find_byte(buf + start, n - start, target & 255)
+        return if r < 0 { -1 } else { start + r }
     }
+    mut i := start
+    t := target & 255
     while i < n {
-        if ptr_read_u8(buf, i) == target { return i }
+        if ptr_read_u8(buf, i) == t { return i }
         i += 1
     }
     return -1
@@ -169,39 +157,34 @@ unsafe fn _find_byte_swar(buf: i64, n: i64, start: i64, target: i64) -> i64 {
 unsafe fn _find_bytes_swar(buf: i64, blen: i64, start: i64, pat: i64, plen: i64, icase: bool) -> i64 {
     if plen <= 0 or start + plen > blen { return -1 }
     p0_raw := ptr_read_u8(pat, 0)
+    if plen == 1 and not icase {
+        return _find_byte_swar(buf, blen, start, p0_raw)
+    }
     limit := blen - plen
     mut i := start
     if not icase {
-        ones := 0x0101010101010101
-        highs := -9187201950435737472
-        bmask := p0_raw *% ones
-        while i + 8 <= limit + 1 {
-            w := ptr_read_i64(buf + i, 0)
-            x := w ^ bmask
-            if ((x -% ones) & (x ^ -1) & highs) != 0 {
-                mut k := 0
-                while k < 8 and i + k <= limit {
-                    if ptr_read_u8(buf, i + k) == p0_raw {
-                        mut j := 1
-                        while j < plen {
-                            if ptr_read_u8(buf, i + k + j) != ptr_read_u8(pat, j) { break }
-                            j += 1
-                        }
-                        if j == plen { return i + k }
-                    }
-                    k += 1
+        plast := ptr_read_u8(pat, plen - 1)
+        limit1 := limit + 1
+        while i + 32 <= limit1 {
+            m1 := simd_eq_mask32(buf + i, p0_raw)
+            if m1 != 0 {
+                m2 := simd_eq_mask32(buf + i + plen - 1, plast)
+                mut m := m1 & m2
+                while m != 0 {
+                    cand := i + ctz64(m)
+                    mut j := 1
+                    while j + 1 < plen and ptr_read_u8(buf, cand + j) == ptr_read_u8(pat, j) { j += 1 }
+                    if j + 1 >= plen { return cand }
+                    m = m & (m - 1)
                 }
             }
-            i += 8
+            i += 32
         }
         while i <= limit {
-            if ptr_read_u8(buf, i) == p0_raw {
+            if ptr_read_u8(buf, i) == p0_raw and ptr_read_u8(buf, i + plen - 1) == plast {
                 mut j := 1
-                while j < plen {
-                    if ptr_read_u8(buf, i + j) != ptr_read_u8(pat, j) { break }
-                    j += 1
-                }
-                if j == plen { return i }
+                while j + 1 < plen and ptr_read_u8(buf, i + j) == ptr_read_u8(pat, j) { j += 1 }
+                if j + 1 >= plen { return i }
             }
             i += 1
         }
@@ -224,13 +207,10 @@ unsafe fn _find_bytes_swar(buf: i64, blen: i64, start: i64, pat: i64, plen: i64,
 
 unsafe fn _has_nul(buf: i64, n: i64) -> bool {
     limit := 4096 if n > 4096 else n
-    ones := 0x0101010101010101
-    highs := -9187201950435737472
     mut i := 0
-    while i + 8 <= limit {
-        w := ptr_read_i64(buf + i, 0)
-        if ((w -% ones) & (w ^ -1) & highs) != 0 { return true }
-        i += 8
+    while i + 32 <= limit {
+        if simd_eq_mask32(buf + i, 0) != 0 { return true }
+        i += 32
     }
     while i < limit {
         if ptr_read_u8(buf, i) == 0 { return true }
@@ -477,7 +457,19 @@ fn ax_scan(args_ptr: i64) -> i64 {
     }
 }
 
-// Fast SWAR line-slice reader for large files:
+unsafe fn _ax_open_readonly(path_ptr: i64, path_len: i64, f_mb: i64, f_cf: i64, av: i64, wbuf: i64) -> i64 {
+    _ := _to_wide(path_ptr, path_len, f_mb, av, wbuf, 4096)
+    ptr_write_i64(av, 0, wbuf)
+    ptr_write_i64(av, 1, 0x80000000)
+    ptr_write_i64(av, 2, 7)
+    ptr_write_i64(av, 3, 0)
+    ptr_write_i64(av, 4, 3)
+    ptr_write_i64(av, 5, 0x08000000)
+    ptr_write_i64(av, 6, 0)
+    return c_call_v(f_cf, 7, av)
+}
+
+// Fast AVX2 line-slice reader for large files:
 // args[0]=path_ptr, args[1]=path_len, args[2]=start_line (1-based), args[3]=end_line (0=EOF),
 // args[4]=numbered (0/1), OUT: args[5]=res_ptr, args[6]=res_len, args[7]=status (0=ok, -3=open_err)
 @shield
@@ -505,15 +497,7 @@ fn ax_read_slice(args_ptr: i64) -> i64 {
     fsize_box := mem_alloc_aligned(16)
     nread_box := mem_alloc_aligned(16)
 
-    _ := _to_wide(path_ptr, path_len, f_mb, av, wbuf, 4096)
-    ptr_write_i64(av, 0, wbuf)
-    ptr_write_i64(av, 1, 0x80000000)
-    ptr_write_i64(av, 2, 7)
-    ptr_write_i64(av, 3, 0)
-    ptr_write_i64(av, 4, 3)
-    ptr_write_i64(av, 5, 0x08000000)
-    ptr_write_i64(av, 6, 0)
-    hf := c_call_v(f_cf, 7, av)
+    hf := _ax_open_readonly(path_ptr, path_len, f_mb, f_cf, av, wbuf)
     if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF {
         mem_free_aligned(nread_box); mem_free_aligned(fsize_box); mem_free_aligned(wbuf); mem_free_aligned(av)
         ptr_write_i64(args_ptr, 7, -3)
@@ -573,6 +557,111 @@ fn ax_read_slice(args_ptr: i64) -> i64 {
     ptr_write_i64(args_ptr, 5, ob.ptr)
     ptr_write_i64(args_ptr, 6, ob.len)
     ptr_write_i64(args_ptr, 7, 0)
+    return 0
+    }
+}
+
+// Fast AVX2 head/tail line reader:
+// args[0]=path_ptr, args[1]=path_len, args[2]=n_lines, args[3]=mode (0=head, 1=tail),
+// OUT: args[4]=res_ptr, args[5]=res_len, args[6]=status (0=ok, -3=open_err)
+@shield
+@export
+fn ax_head_tail(args_ptr: i64) -> i64 {
+    unsafe {
+    path_ptr := ptr_read_i64(args_ptr, 0)
+    path_len := ptr_read_i64(args_ptr, 1)
+    n_lines := ptr_read_i64(args_ptr, 2)
+    tail_mode := ptr_read_i64(args_ptr, 3) != 0
+
+    k32 := dll_load("kernel32.dll")
+    if k32 == 0 { return -1 }
+    f_mb := dll_sym(k32, "MultiByteToWideChar")
+    f_cf := dll_sym(k32, "CreateFileW")
+    f_gs := dll_sym(k32, "GetFileSizeEx")
+    f_rf := dll_sym(k32, "ReadFile")
+    f_ch := dll_sym(k32, "CloseHandle")
+    if f_mb == 0 or f_cf == 0 or f_gs == 0 or f_rf == 0 or f_ch == 0 { return -2 }
+
+    av := mem_alloc_aligned(128)
+    wbuf := mem_alloc_aligned(8192)
+    fsize_box := mem_alloc_aligned(16)
+    nread_box := mem_alloc_aligned(16)
+
+    hf := _ax_open_readonly(path_ptr, path_len, f_mb, f_cf, av, wbuf)
+    if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF {
+        mem_free_aligned(nread_box); mem_free_aligned(fsize_box); mem_free_aligned(wbuf); mem_free_aligned(av)
+        ptr_write_i64(args_ptr, 6, -3)
+        return -3
+    }
+
+    mut ob := _ob_new(4096)
+    if n_lines > 0 {
+        ptr_write_i64(fsize_box, 0, 0)
+        ptr_write_i64(av, 0, hf)
+        ptr_write_i64(av, 1, fsize_box)
+        ok_sz := (c_call_v(f_gs, 2, av) & 0xFFFFFFFF) != 0
+        fsz := ptr_read_i64(fsize_box, 0)
+        if ok_sz and fsz > 0 and fsz <= 134217728 {
+            if not tail_mode {
+                // Chunked streaming head: stops reading as soon as n_lines newlines are reached
+                cbuf := mem_alloc_aligned(65536)
+                mut rem_lines := n_lines
+                while rem_lines > 0 {
+                    ptr_write_i64(nread_box, 0, 0)
+                    ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, cbuf)
+                    ptr_write_i64(av, 2, 65536); ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+                    ok_r := (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) != 0
+                    nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                    if not ok_r or nr <= 0 { break }
+                    mut pos := 0
+                    while pos < nr and rem_lines > 0 {
+                        nl := _find_byte_swar(cbuf, nr, pos, 10)
+                        if nl < 0 {
+                            _ob_push_raw(mut ob, cbuf + pos, nr - pos)
+                            pos = nr
+                        } else {
+                            _ob_push_raw(mut ob, cbuf + pos, nl + 1 - pos)
+                            pos = nl + 1
+                            rem_lines -= 1
+                        }
+                    }
+                }
+                mem_free_aligned(cbuf)
+            } else {
+                fbuf := mem_alloc_aligned(fsz + 16)
+                ptr_write_i64(nread_box, 0, 0)
+                ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf)
+                ptr_write_i64(av, 2, fsz); ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+                ok_r := (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) != 0
+                nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                if ok_r and nr > 0 {
+                    mut i := nr - 1
+                    if ptr_read_u8(fbuf, i) == 10 { i -= 1 }
+                    mut seen := 0
+                    mut start := 0
+                    while i >= 0 {
+                        if ptr_read_u8(fbuf, i) == 10 {
+                            seen += 1
+                            if seen >= n_lines {
+                                start = i + 1
+                                break
+                            }
+                        }
+                        i -= 1
+                    }
+                    _ob_push_raw(mut ob, fbuf + start, nr - start)
+                }
+                mem_free_aligned(fbuf)
+            }
+        }
+    }
+
+    ptr_write_i64(av, 0, hf)
+    _ := c_call_v(f_ch, 1, av)
+    mem_free_aligned(nread_box); mem_free_aligned(fsize_box); mem_free_aligned(wbuf); mem_free_aligned(av)
+    ptr_write_i64(args_ptr, 4, ob.ptr)
+    ptr_write_i64(args_ptr, 5, ob.len)
+    ptr_write_i64(args_ptr, 6, 0)
     return 0
     }
 }

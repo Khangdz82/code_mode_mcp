@@ -1,10 +1,22 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """Minimal worker-side proxy talking to native Axon McpHub over keep-alive loopback TCP."""
-from concurrent.futures import ThreadPoolExecutor
 import json
 import socket
 import threading
+
+_POOL = None
+_POOL_LOCK = threading.Lock()
+
+
+def _get_pool():
+    global _POOL
+    if _POOL is None:
+        with _POOL_LOCK:
+            if _POOL is None:
+                from concurrent.futures import ThreadPoolExecutor
+                _POOL = ThreadPoolExecutor(max_workers=8)
+    return _POOL
 
 
 def _norm_name(name):
@@ -139,15 +151,34 @@ class McpClient:
         if not items:
             return []
 
-        def _invoke(item):
+        norm_calls = []
+        servers = set()
+        for item in items:
             if len(item) == 2:
-                return self.call(item[0], arguments=item[1])
-            if len(item) == 3:
-                return self.call(item[0], item[1], arguments=item[2])
-            raise ValueError("Each call must be ('server/tool', args_dict) or ('server', 'tool', args_dict)")
+                srv_path, args = item[0], item[1]
+                if "/" not in srv_path:
+                    raise ValueError("Each call must be ('server/tool', args_dict) or ('server', 'tool', args_dict)")
+                srv, tl = srv_path.split("/", 1)
+            elif len(item) == 3:
+                srv, tl, args = item[0], item[1], item[2]
+            else:
+                raise ValueError("Each call must be ('server/tool', args_dict) or ('server', 'tool', args_dict)")
+            servers.add(srv)
+            norm_calls.append({"server": srv, "tool": tl, "arguments": dict(args or {})})
 
-        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(items)))) as pool:
-            return list(pool.map(_invoke, items))
+        if len(items) == 1:
+            c = norm_calls[0]
+            return [self.call(c["server"], c["tool"], c["arguments"])]
+
+        # Same-server calls serialize cleanly in ONE TCP batch frame instead of N socket hops
+        if len(servers) == 1 and self._port:
+            return self._request("batch", {"calls": norm_calls})
+
+        def _invoke(c):
+            return self.call(c["server"], c["tool"], c["arguments"])
+
+        pool = _get_pool()
+        return list(pool.map(_invoke, norm_calls))
 
     def __dir__(self):
         base = ["servers", "reload", "search", "describe", "call", "parallel"]

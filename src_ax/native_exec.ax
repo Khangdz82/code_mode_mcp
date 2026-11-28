@@ -1,0 +1,673 @@
+// Pure Axon Zero-Python Native Batch Executor (`src_ax/native_exec.ax`).
+// Executes workspace file/edit/search/symbol/shell/HTTP ops via fast_fs AVX2 + std::shutil + std::agent_toolkit
+// with $prev / $0..$9 pipeline chaining, HTML text extraction, and direct in-process McpHub calls.
+
+use std::str
+use std::ds
+use std::path
+use std::fs
+use std::shutil
+use std::difflib
+use std::subprocess
+use std::fetch
+use std::agent_toolkit
+use src_ax::jsonx
+use src_ax::proc
+use src_ax::hub
+use src_ax::fast_fs
+
+struct NxOutcome {
+    ok_all: bool
+    text: str
+}
+
+fn _nx_resolve(base_cwd: str, raw_p: str) -> str {
+    if str_len(raw_p) == 0 { return base_cwd }
+    exp := shutil_expanduser(raw_p)
+    if path_is_abs(exp) { return path_normalize(exp) }
+    if str_len(base_cwd) == 0 { return path_normalize(exp) }
+    return path_normalize(path_join(base_cwd, exp))
+}
+
+fn _nx_trim(s: str) -> str {
+    n := str_len(s)
+    mut l := 0
+    while l < n {
+        b := str_byte(s, l)
+        if b == 32 or b == 9 or b == 10 or b == 13 { l += 1 } else { break }
+    }
+    mut r := n
+    while r > l {
+        b := str_byte(s, r - 1)
+        if b == 32 or b == 9 or b == 10 or b == 13 { r -= 1 } else { break }
+    }
+    return if l == 0 and r == n { s } else { str_slice(s, l, r) }
+}
+
+fn _nx_is_word_byte(b: i64) -> bool {
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+}
+
+fn _nx_subst_refs(step_j: str, prev_out: str, outs: StrVec) -> str {
+    if str_find(step_j, "$", 0) < 0 { return step_j }
+    n := str_len(step_j)
+    ocnt := svec_len(outs)
+    mut db := db_new(n + 128)
+    mut in_str := false
+    mut esc := false
+    mut i := 0
+    while i < n {
+        b := str_byte(step_j, i)
+        if not in_str {
+            db_push_byte(mut db, b)
+            if b == 34 { in_str = true; esc = false }
+            i += 1
+            continue
+        }
+        if esc {
+            db_push_byte(mut db, b)
+            esc = false
+            i += 1
+            continue
+        }
+        if b == 92 {
+            db_push_byte(mut db, b)
+            esc = true
+            i += 1
+            continue
+        }
+        if b == 34 {
+            db_push_byte(mut db, b)
+            in_str = false
+            i += 1
+            continue
+        }
+        if b == 36 and i + 1 < n {
+            if i + 5 <= n and str_eq(str_slice(step_j, i, i + 5), "$prev") and (i + 5 >= n or not _nx_is_word_byte(str_byte(step_j, i + 5))) {
+                if ocnt > 0 { jx_push_escaped(mut db, _nx_trim(prev_out)) }
+                i += 5
+                continue
+            }
+            d := str_byte(step_j, i + 1)
+            if d >= 48 and d <= 57 and (i + 2 >= n or not _nx_is_word_byte(str_byte(step_j, i + 2))) {
+                idx := d - 48
+                if idx < ocnt {
+                    jx_push_escaped(mut db, _nx_trim(svec_get(outs, idx)))
+                    i += 2
+                    continue
+                }
+            }
+        }
+        db_push_byte(mut db, b)
+        i += 1
+    }
+    return db_take_str(move db)
+}
+
+fn _nx_is_html_resp(headers_raw: str, body: str) -> bool {
+    hl := _hb_lower_ascii(headers_raw)
+    if str_find(hl, "text/html", 0) >= 0 or str_find(hl, "xhtml", 0) >= 0 { return true }
+    head_lim := if str_len(body) > 512 { 512 } else { str_len(body) }
+    bl := _hb_lower_ascii(str_slice(body, 0, head_lim))
+    return str_find(bl, "<html", 0) >= 0 or str_find(bl, "<!doctype", 0) >= 0
+}
+
+fn _nx_html_to_text(raw: str) -> str {
+    n := str_len(raw)
+    mut db := db_new(n / 2 + 64)
+    mut i := 0
+    mut skip_depth := 0
+    mut prev_space := true
+    mut prev_nl := 2
+    while i < n {
+        b := str_byte(raw, i)
+        if b == 60 { // '<'
+            gt := str_find_byte(raw, 62, i + 1)
+            if gt < 0 { break }
+            tag_raw := str_slice(raw, i + 1, gt)
+            mut tl := _hb_lower_ascii(_nx_trim(tag_raw))
+            mut is_end := false
+            if str_len(tl) > 0 and str_byte(tl, 0) == 47 {
+                is_end = true
+                tl = str_slice(tl, 1, str_len(tl))
+            }
+            mut te := 0
+            while te < str_len(tl) {
+                tb := str_byte(tl, te)
+                if tb == 32 or tb == 9 or tb == 10 or tb == 13 or tb == 47 { break }
+                te += 1
+            }
+            tname := str_slice(tl, 0, te)
+            if str_eq(tname, "script") or str_eq(tname, "style") or str_eq(tname, "noscript") or str_eq(tname, "svg") {
+                if is_end {
+                    if skip_depth > 0 { skip_depth -= 1 }
+                } else {
+                    skip_depth += 1
+                }
+            } else if skip_depth == 0 {
+                if str_eq(tname, "p") or str_eq(tname, "br") or str_eq(tname, "div") or str_eq(tname, "li") or str_eq(tname, "tr") or str_eq(tname, "h1") or str_eq(tname, "h2") or str_eq(tname, "h3") or str_eq(tname, "h4") or str_eq(tname, "h5") or str_eq(tname, "h6") {
+                    if prev_nl < 1 {
+                        db_push_byte(mut db, 10)
+                        prev_nl += 1
+                        prev_space = true
+                    }
+                }
+            }
+            i = gt + 1
+            continue
+        }
+        if skip_depth > 0 {
+            i += 1
+            continue
+        }
+        if b == 38 { // '&' basic entity decode
+            semi := str_find_byte(raw, 59, i + 1)
+            if semi > i and semi - i <= 8 {
+                ent := str_slice(raw, i + 1, semi)
+                if str_eq(ent, "amp") { db_push_byte(mut db, 38); prev_space = false; prev_nl = 0; i = semi + 1; continue }
+                if str_eq(ent, "lt") { db_push_byte(mut db, 60); prev_space = false; prev_nl = 0; i = semi + 1; continue }
+                if str_eq(ent, "gt") { db_push_byte(mut db, 62); prev_space = false; prev_nl = 0; i = semi + 1; continue }
+                if str_eq(ent, "quot") { db_push_byte(mut db, 34); prev_space = false; prev_nl = 0; i = semi + 1; continue }
+                if str_eq(ent, "#39") or str_eq(ent, "apos") { db_push_byte(mut db, 39); prev_space = false; prev_nl = 0; i = semi + 1; continue }
+                if str_eq(ent, "nbsp") {
+                    if not prev_space { db_push_byte(mut db, 32); prev_space = true }
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        if b == 32 or b == 9 or b == 13 or b == 10 {
+            if b == 10 {
+                if prev_nl < 1 and db.len > 0 {
+                    db_push_byte(mut db, 10)
+                    prev_nl += 1
+                }
+                prev_space = true
+            } else if not prev_space and db.len > 0 {
+                db_push_byte(mut db, 32)
+                prev_space = true
+            }
+        } else {
+            db_push_byte(mut db, b)
+            prev_space = false
+            prev_nl = 0
+        }
+        i += 1
+    }
+    return _nx_trim(db_take_str(move db))
+}
+
+fn _nx_head_tail(full: str, n_lines: i64, is_tail: bool) -> str ! i64 {
+    st := shutil_stat(full)
+    if not st.exists or not st.is_file { return err(404) }
+    if st.size > 67108864 { return err(413) }
+    if n_lines <= 0 { return ok("") }
+    raw := shutil_read_text(full, 67108864) or return err(404)
+    n := str_len(raw)
+    if n == 0 { return ok("") }
+
+    if not is_tail {
+        mut count := 0
+        mut pos := 0
+        while pos < n {
+            nl := str_find_byte(raw, 10, pos)
+            if nl < 0 { pos = n; break }
+            pos = nl + 1
+            count += 1
+            if count >= n_lines { break }
+        }
+        return ok(str_slice(raw, 0, pos))
+    }
+
+    mut i := n - 1
+    if str_byte(raw, i) == 10 { i -= 1 }
+    mut seen := 0
+    mut start := 0
+    while i >= 0 {
+        if str_byte(raw, i) == 10 {
+            seen += 1
+            if seen >= n_lines {
+                start = i + 1
+                break
+            }
+        }
+        i -= 1
+    }
+    return ok(str_slice(raw, start, n))
+}
+
+fn _nx_format_mcp_search_compact(raw_json: str) -> str {
+    mut items := jx_arr_items(raw_json)
+    ic := svec_len(items)
+    if ic == 0 {
+        svec_free(move items)
+        return "(no matching upstream tools)"
+    }
+    mut db := db_new(ic * 128 + 64)
+    mut i := 0
+    while i < ic {
+        it := svec_get(items, i)
+        srv := jx_obj_get_str(it, "server")
+        sig := jx_obj_get_str(it, "signature")
+        desc := jx_obj_get_str(it, "description")
+        if i > 0 { db_push_byte(mut db, 10) }
+        db_push_str(mut db, f"{srv}/{sig}")
+        if str_len(desc) > 0 {
+            db_push_str(mut db, f" — {desc}")
+        }
+        i += 1
+    }
+    svec_free(move items)
+    return db_take_str(move db)
+}
+
+fn _nx_run_step(mut hub: HbHub, base_cwd: str, step_j: str, step_cap: i64) -> (bool, str, str) {
+    op := jx_obj_get_str(step_j, "op")
+    if str_len(op) == 0 {
+        return (false, "unknown", "Missing 'op' field in step")
+    }
+
+    if str_eq(op, "read") {
+        p := jx_obj_get_str(step_j, "path")
+        if str_len(p) == 0 { return (false, op, "Missing 'path'") }
+        full := _nx_resolve(base_cwd, p)
+        sl := jx_obj_get_i64(step_j, "start_line", 1)
+        el := jx_obj_get_i64(step_j, "end_line", 0)
+        num := jx_obj_get_bool(step_j, "numbered", false)
+        mc := jx_obj_get_i64(step_j, "max_chars", step_cap)
+        res := tk_read(full, sl, el, num, mc) or "__ERR__"
+        if str_eq(res, "__ERR__") { return (false, op, f"Read failed: {full}") }
+        return (true, op, res)
+    }
+
+    if str_eq(op, "read_many") {
+        parr := jx_obj_get_raw(step_j, "paths")
+        pfrom := jx_obj_get_str(step_j, "paths_from")
+        mut items := svec_new(8, 256)
+        if str_len(parr) >= 2 and str_byte(parr, 0) == 91 {
+            mut raw_items := jx_arr_items(parr)
+            mut ri := 0
+            while ri < svec_len(raw_items) {
+                svec_push(mut items, jx_unquote(svec_get(raw_items, ri)))
+                ri += 1
+            }
+            svec_free(move raw_items)
+        } else if str_len(pfrom) > 0 {
+            mut pos := 0
+            pn := str_len(pfrom)
+            while pos < pn {
+                mut nl := str_find_byte(pfrom, 10, pos)
+                if nl < 0 { nl = pn }
+                item := _nx_trim(str_slice(pfrom, pos, nl))
+                if str_len(item) > 0 { svec_push(mut items, item) }
+                if nl >= pn { break }
+                pos = nl + 1
+            }
+        } else {
+            svec_free(move items)
+            return (false, op, "Missing 'paths' array or 'paths_from' string")
+        }
+
+        sl := jx_obj_get_i64(step_j, "start_line", 1)
+        el := jx_obj_get_i64(step_j, "end_line", 0)
+        num := jx_obj_get_bool(step_j, "numbered", false)
+        on_err := jx_obj_get_str(step_j, "on_error")
+        ic := svec_len(items)
+        mut db := db_new(ic * 512 + 128)
+        mut all_ok := true
+        mut i := 0
+        while i < ic {
+            rp := svec_get(items, i)
+            full := _nx_resolve(base_cwd, rp)
+            if i > 0 { db_push_byte(mut db, 10) }
+            db_push_str(mut db, f"-- {rp} --\n")
+            txt := tk_read(full, sl, el, num, step_cap) or "__ERR__"
+            if str_eq(txt, "__ERR__") {
+                if str_eq(on_err, "none") {
+                    db_push_str(mut db, "[missing]\n")
+                } else {
+                    all_ok = false
+                    db_push_str(mut db, f"[error reading {full}]\n")
+                    break
+                }
+            } else {
+                db_push_str(mut db, txt)
+                if str_len(txt) > 0 and str_byte(txt, str_len(txt) - 1) != 10 {
+                    db_push_byte(mut db, 10)
+                }
+            }
+            i += 1
+        }
+        svec_free(move items)
+        return (all_ok, op, db_take_str(move db))
+    }
+
+    if str_eq(op, "head") or str_eq(op, "tail") {
+        p := jx_obj_get_str(step_j, "path")
+        if str_len(p) == 0 { return (false, op, "Missing 'path'") }
+        full := _nx_resolve(base_cwd, p)
+        n := jx_obj_get_i64(step_j, "n", 50)
+        res := _nx_head_tail(full, n, str_eq(op, "tail")) or "__ERR__"
+        if str_eq(res, "__ERR__") { return (false, op, f"{op} failed: {full}") }
+        return (true, op, res)
+    }
+
+    if str_eq(op, "stat") {
+        p := jx_obj_get_str(step_j, "path")
+        full := _nx_resolve(base_cwd, p)
+        st := shutil_stat(full)
+        if not st.exists { return (true, op, f"missing: {full}") }
+        kind := if st.is_dir { "dir" } else if st.is_file { "file" } else { "other" }
+        return (true, op, f"{kind} size={st.size} mtime_ns={st.mtime_ns} path={full}")
+    }
+
+    if str_eq(op, "create_file") {
+        p := jx_obj_get_str(step_j, "path")
+        if str_len(p) == 0 { return (false, op, "Missing 'path'") }
+        full := _nx_resolve(base_cwd, p)
+        ow := jx_obj_get_bool(step_j, "overwrite", false)
+        if not ow and shutil_stat(full).exists {
+            return (false, op, f"File exists (pass overwrite=true): {full}")
+        }
+        cnt := jx_obj_get_str(step_j, "content")
+        res := tk_write(full, cnt, true, false) or "__ERR__"
+        if str_eq(res, "__ERR__") { return (false, op, f"create_file failed: {full}") }
+        return (true, op, res)
+    }
+
+    if str_eq(op, "write") {
+        p := jx_obj_get_str(step_j, "path")
+        if str_len(p) == 0 { return (false, op, "Missing 'path'") }
+        full := _nx_resolve(base_cwd, p)
+        cnt := jx_obj_get_str(step_j, "content")
+        app := jx_obj_get_bool(step_j, "append", false)
+        res := tk_write(full, cnt, true, app) or "__ERR__"
+        if str_eq(res, "__ERR__") { return (false, op, f"write failed: {full}") }
+        return (true, op, res)
+    }
+
+    if str_eq(op, "edit") {
+        p := jx_obj_get_str(step_j, "path")
+        old_s := jx_obj_get_str(step_j, "old")
+        new_s := jx_obj_get_str(step_j, "new")
+        if str_len(p) == 0 or str_len(old_s) == 0 { return (false, op, "Missing 'path' or 'old'") }
+        full := _nx_resolve(base_cwd, p)
+        ra := jx_obj_get_bool(step_j, "replace_all", false)
+        ec := jx_obj_get_i64(step_j, "expected_count", -1)
+        sd := jx_obj_get_bool(step_j, "show_diff", false)
+        res := tk_edit(full, old_s, new_s, ra, ec, sd) or "__ERR__"
+        if str_eq(res, "__ERR__") { return (false, op, f"Edit failed (missing/ambiguous): {full}") }
+        return (true, op, res)
+    }
+
+    if str_eq(op, "multi_edit") {
+        p := jx_obj_get_str(step_j, "path")
+        edits_j := jx_obj_get_raw(step_j, "edits")
+        if str_len(p) == 0 or str_len(edits_j) < 2 { return (false, op, "Missing 'path' or 'edits'") }
+        full := _nx_resolve(base_cwd, p)
+        sd := jx_obj_get_bool(step_j, "show_diff", false)
+        res := tk_multi_edit(full, edits_j, sd) or "__ERR__"
+        if str_eq(res, "__ERR__") { return (false, op, f"multi_edit failed: {full}") }
+        return (true, op, res)
+    }
+
+    if str_eq(op, "diff") {
+        mut a := jx_obj_get_str(step_j, "a")
+        mut b := jx_obj_get_str(step_j, "b")
+        is_files := jx_obj_get_bool(step_j, "files", false)
+        ctx := jx_obj_get_i64(step_j, "context", 3)
+        mut lbl_a := "a"
+        mut lbl_b := "b"
+        if is_files {
+            lbl_a = a
+            lbl_b = b
+            a = shutil_read_text(_nx_resolve(base_cwd, a), 33554432) or return (false, op, f"Cannot read: {a}")
+            b = shutil_read_text(_nx_resolve(base_cwd, b), 33554432) or return (false, op, f"Cannot read: {b}")
+        }
+        return (true, op, diff_unified(a, b, lbl_a, lbl_b, ctx))
+    }
+
+    if str_eq(op, "mkdir") {
+        p := jx_obj_get_str(step_j, "path")
+        full := _nx_resolve(base_cwd, p)
+        if not shutil_mkdir_all(full) { return (false, op, f"mkdir failed: {full}") }
+        return (true, op, f"OK: mkdir {full}")
+    }
+
+    if str_eq(op, "cp") {
+        src := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "src"))
+        dst := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "dst"))
+        ow := jx_obj_get_bool(step_j, "overwrite", true)
+        st := shutil_stat(src)
+        if not st.exists { return (false, op, f"Source missing: {src}") }
+        if st.is_dir {
+            if not shutil_copytree(src, dst) { return (false, op, f"copytree failed: {src} -> {dst}") }
+            return (true, op, f"OK: copied dir {src} -> {dst}")
+        }
+        if not ow and shutil_stat(dst).exists { return (false, op, f"Destination exists: {dst}") }
+        par := path_dirname(dst)
+        if str_len(par) > 0 and not str_eq(par, ".") { _ := shutil_mkdir_all(par) }
+        if not shutil_copyfile(src, dst) { return (false, op, f"copyfile failed: {src} -> {dst}") }
+        return (true, op, f"OK: copied file {src} -> {dst}")
+    }
+
+    if str_eq(op, "mv") {
+        src := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "src"))
+        dst := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "dst"))
+        par := path_dirname(dst)
+        if str_len(par) > 0 and not str_eq(par, ".") { _ := shutil_mkdir_all(par) }
+        if not shutil_move(src, dst) { return (false, op, f"mv failed: {src} -> {dst}") }
+        return (true, op, f"OK: moved {src} -> {dst}")
+    }
+
+    if str_eq(op, "rm") {
+        full := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "path"))
+        rec := jx_obj_get_bool(step_j, "recursive", false)
+        st := shutil_stat(full)
+        if not st.exists { return (true, op, f"already missing: {full}") }
+        if st.is_dir and not st.is_symlink and not rec {
+            return (false, op, f"Pass recursive=true to remove directory: {full}")
+        }
+        if not shutil_rmtree(full) { return (false, op, f"rm failed or blocked: {full}") }
+        return (true, op, f"OK: removed {full}")
+    }
+
+    if str_eq(op, "glob") {
+        mut pat := jx_obj_get_str(step_j, "pattern")
+        if str_len(pat) == 0 { pat = "**/*" }
+        raw_root := jx_obj_get_str(step_j, "path")
+        root := _nx_resolve(base_cwd, if str_len(raw_root) > 0 { raw_root } else { jx_obj_get_str(step_j, "root") })
+        inc_h := jx_obj_get_bool(step_j, "include_hidden", false)
+        lim := jx_obj_get_i64(step_j, "limit", 500)
+        return (true, op, ff_glob(hub.api, root, pat, inc_h, lim))
+    }
+
+    if str_eq(op, "grep") {
+        pat := jx_obj_get_str(step_j, "pattern")
+        if str_len(pat) == 0 { return (false, op, "Missing 'pattern'") }
+        root := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "path"))
+        gf := jx_obj_get_str(step_j, "glob_filter")
+        ic := jx_obj_get_bool(step_j, "ignore_case", false)
+        urx := jx_obj_get_bool(step_j, "regex", true)
+        ctx := jx_obj_get_i64(step_j, "context", 0)
+        mr := jx_obj_get_i64(step_j, "max_results", 200)
+        fo := jx_obj_get_bool(step_j, "files_only", false)
+        inc_h := jx_obj_get_bool(step_j, "include_hidden", false)
+        return (true, op, ff_grep(hub.api, root, pat, gf, ic, urx, ctx, mr, fo, inc_h))
+    }
+
+    if str_eq(op, "find_symbols") {
+        tgt := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "path"))
+        kind := jx_obj_get_str(step_j, "kind")
+        lim := jx_obj_get_i64(step_j, "limit", 300)
+        return (true, op, ff_find_symbols(hub.api, tgt, kind, lim))
+    }
+
+    if str_eq(op, "ls") {
+        root := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "path"))
+        inc_h := jx_obj_get_bool(step_j, "include_hidden", false)
+        lim := jx_obj_get_i64(step_j, "limit", 500)
+        return (true, op, tk_ls(root, inc_h, lim))
+    }
+
+    if str_eq(op, "tree") {
+        root := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "path"))
+        md := jx_obj_get_i64(step_j, "max_depth", 3)
+        inc_h := jx_obj_get_bool(step_j, "include_hidden", false)
+        lim := jx_obj_get_i64(step_j, "limit", 300)
+        return (true, op, tk_tree(root, md, inc_h, lim))
+    }
+
+    if str_eq(op, "sh") {
+        cmd := jx_obj_get_str(step_j, "cmd")
+        if str_len(cmd) == 0 { return (false, op, "Missing 'cmd'") }
+        scwd := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "cwd"))
+        to_s := jx_obj_get_i64(step_j, "timeout", 60)
+        chk := jx_obj_get_bool(step_j, "check", false)
+        sr := tk_sh(cmd, scwd, to_s * 1000)
+        mut db := db_new(str_len(sr.stdout) + str_len(sr.stderr) + 64)
+        if sr.exit_code != 0 or sr.timed_out {
+            db_push_str(mut db, f"[rc={sr.exit_code}")
+            if sr.timed_out { db_push_str(mut db, " TIMEOUT") }
+            db_push_str(mut db, "]\n")
+        }
+        if str_len(sr.stdout) > 0 { db_push_str(mut db, sr.stdout) }
+        if str_len(sr.stderr) > 0 {
+            if db.len > 0 { db_push_str(mut db, "\n[stderr]\n") }
+            db_push_str(mut db, sr.stderr)
+        }
+        out_txt := db_take_str(move db)
+        ok_step := if chk { sr.ok_flag } else { not sr.timed_out }
+        return (ok_step, op, out_txt)
+    }
+
+    if str_eq(op, "fetch") {
+        url := jx_obj_get_str(step_j, "url")
+        if str_len(url) == 0 { return (false, op, "Missing 'url'") }
+        mut meth := jx_obj_get_str(step_j, "method")
+        if str_len(meth) == 0 { meth = "GET" }
+        hdrs := jx_obj_get_str(step_j, "headers")
+        body := jx_obj_get_str(step_j, "body")
+        to_s := jx_obj_get_i64(step_j, "timeout", 30)
+        priv := jx_obj_get_bool(step_j, "allow_private", true)
+        want_raw := jx_obj_get_bool(step_j, "raw", false)
+        fr := tk_fetch(url, meth, hdrs, body, to_s * 1000, priv) or FetchResponse(ok_flag = false, status = 0, final_url = url, headers_raw = "", body = "Fetch error", duration_us = 0)
+        clean_body := if not want_raw and _nx_is_html_resp(fr.headers_raw, fr.body) { _nx_html_to_text(fr.body) } else { fr.body }
+        return (fr.ok_flag, op, f"[{fr.status}] {clean_body}")
+    }
+
+    if str_eq(op, "mcp_servers") {
+        return (true, op, jx_minify(hb_servers_json(hub)))
+    }
+
+    if str_eq(op, "mcp_reload") {
+        hb_reload(mut hub)
+        return (true, op, svec_join(hub.srv_names, ", "))
+    }
+
+    if str_eq(op, "mcp_search") {
+        q := jx_obj_get_str(step_j, "query")
+        srv := jx_obj_get_str(step_j, "server")
+        lim := jx_obj_get_i64(step_j, "limit", 20)
+        raw := hb_search_json(mut hub, q, srv, lim)
+        return (true, op, _nx_format_mcp_search_compact(raw))
+    }
+
+    if str_eq(op, "mcp_describe") {
+        tgt := jx_obj_get_str(step_j, "target")
+        tl := jx_obj_get_str(step_j, "tool")
+        res := hb_describe_str(mut hub, tgt, tl) or ""
+        if str_len(res) == 0 { return (false, op, f"Tool not found: {tgt}") }
+        return (true, op, res)
+    }
+
+    if str_eq(op, "mcp_call") {
+        mut srv := jx_obj_get_str(step_j, "server")
+        mut tl := jx_obj_get_str(step_j, "tool")
+        if str_len(tl) == 0 {
+            sl := str_find_byte(srv, 47, 0)
+            if sl >= 0 {
+                tl = str_slice(srv, sl + 1, str_len(srv))
+                srv = str_slice(srv, 0, sl)
+            }
+        }
+        if str_len(srv) == 0 or str_len(tl) == 0 {
+            return (false, op, "Missing 'server' or 'tool' (or 'server/tool')")
+        }
+        args_j := jx_obj_get_raw(step_j, "arguments")
+        to_s := jx_obj_get_i64(step_j, "timeout", 120)
+        res := hb_call_tool_raw(mut hub, srv, tl, args_j, to_s) or "__ERR_CALL__"
+        if str_eq(res, "__ERR_CALL__") {
+            return (false, op, f"Upstream MCP call failed: {srv}/{tl}")
+        }
+        if str_len(res) >= 10 and str_eq(str_slice(res, 0, 10), "__ISERR__:") {
+            return (false, op, str_slice(res, 10, str_len(res)))
+        }
+        return (true, op, res)
+    }
+
+    return (false, op, f"Unknown ax_exec op '{op}'")
+}
+
+@shield
+fn nx_exec(mut hub: HbHub, base_cwd: str, ops_raw: str, max_out: i64 = 24000) -> NxOutcome {
+    mut trimmed := ops_raw
+    p0 := jx_skip_ws(trimmed, 0)
+    if p0 >= str_len(trimmed) {
+        return NxOutcome(ok_all = false, text = "Missing required parameter 'ops'.")
+    }
+    ch0 := str_byte(trimmed, p0)
+    if ch0 == 34 {
+        trimmed = jx_unquote(str_slice(trimmed, p0, jx_span_end(trimmed, p0)))
+    }
+    p1 := jx_skip_ws(trimmed, 0)
+    if p1 >= str_len(trimmed) {
+        return NxOutcome(ok_all = false, text = "Missing required parameter 'ops'.")
+    }
+    mut arr_json := trimmed
+    if str_byte(trimmed, p1) == 123 {
+        arr_json = "[" + str_slice(trimmed, p1, jx_span_end(trimmed, p1)) + "]"
+    } else if str_byte(trimmed, p1) != 91 {
+        return NxOutcome(ok_all = false, text = "'ops' must be a JSON array or op object.")
+    }
+
+    mut items := jx_arr_items(arr_json)
+    ic := svec_len(items)
+    if ic == 0 {
+        svec_free(move items)
+        return NxOutcome(ok_all = true, text = "(no ops)")
+    }
+
+    if ic == 1 {
+        it0 := svec_get(items, 0)
+        (ok0, _, out0) := _nx_run_step(mut hub, base_cwd, it0, max_out)
+        svec_free(move items)
+        return NxOutcome(ok_all = ok0, text = out0)
+    }
+
+    mut outs := svec_new(ic + 2, 1024)
+    mut prev_out := ""
+    mut db := db_new(ic * 512 + 256)
+    mut all_ok := true
+    mut step_cap := max_out / ic
+    if step_cap < 1024 { step_cap = 1024 }
+    mut i := 0
+    while i < ic {
+        step_raw := _nx_subst_refs(svec_get(items, i), prev_out, outs)
+        (ok_s, op_nm, out_s) := _nx_run_step(mut hub, base_cwd, step_raw, step_cap)
+        if not ok_s { all_ok = false }
+        svec_push(mut outs, out_s)
+        prev_out = out_s
+        if i > 0 { db_push_byte(mut db, 10) }
+        if ok_s {
+            db_push_str(mut db, f"=== [{i}] {op_nm} ===\n")
+        } else {
+            db_push_str(mut db, f"=== [{i}] ERROR {op_nm} ===\n")
+        }
+        db_push_str(mut db, out_s)
+        i += 1
+    }
+    svec_free(move outs)
+    svec_free(move items)
+    return NxOutcome(ok_all = all_ok, text = db_take_str(move db))
+}

@@ -10,6 +10,7 @@ use src_ax::jsonx
 use src_ax::proc
 use src_ax::hub
 use src_ax::cli
+use src_ax::native_exec
 
 fn _cm_find_python(api: PxApi) -> str {
     ov := px_env_get(api, "CODE_MODE_PYTHON")
@@ -53,17 +54,17 @@ fn _cm_spawn_worker(api: PxApi, python_exe: str, worker_py: str, cwd: str, br: H
 }
 
 fn _cm_upstream_summary(hub: HbHub, dll_exists: bool) -> str {
-    core_note := if dll_exists { "Axon native host + core_ax DLL active." } else { "Axon native host active." }
     cnt := svec_len(hub.srv_names)
+    core_note := if dll_exists { "Axon AVX2" } else { "Axon" }
     if cnt == 0 {
-        return f"{core_note} No upstream MCP servers detected yet (call mcp.reload() after configuring)."
+        return f"[{core_note}; no upstreams]"
     }
     names := svec_join(hub.srv_names, ", ")
-    return f"{core_note} Upstream MCP servers (lazy-loaded + schema-cached): {names}."
+    return f"[{core_note}; upstreams(lazy+cached): {names}]"
 }
 
-fn _cm_text_result(text: str, is_error: bool) -> str {
-    capped := jx_truncate_utf8(text, 50000)
+fn _cm_text_result(text: str, is_error: bool, max_chars: i64 = 24000) -> str {
+    capped := jx_truncate_utf8(text, max_chars)
     mut db := db_new(str_len(capped) * 2 + 128)
     db_push_str(mut db, "{\"content\":[{\"type\":\"text\",\"text\":\"")
     jx_push_escaped(mut db, capped)
@@ -96,19 +97,22 @@ fn _cm_rpc_err(raw_id: str, code: i64, msg: str) -> str {
 
 fn _cm_tools_list_json(hub: HbHub, dll_exists: bool) -> str {
     summary := _cm_upstream_summary(hub, dll_exists)
-    py_desc := "Execute Python in a pre-warmed PERSISTENT session (keeps variables, imports, cwd) to batch multi-step agent workflows into ONE fast call. 42 built-in globals (no import needed): read, read_many, read_bytes, head, tail, stat, hash_file, create_file, write, write_bytes, edit, multi_edit, diff, mkdir, cp, mv, rm, glob, grep, ls, tree, find_symbols, sh, sh_many, which, env, pwd, cd, fetch, fetch_text, web_search, download, port_open, read_json, write_json, read_csv, sqlite_query, parallel, pmap, bg (run/status/wait/kill), tools_help, and `mcp` (mcp.servers, mcp.search, mcp.describe, mcp.call, mcp.parallel, mcp.<server>.<tool>). " + summary
-    rst_desc := "Reset the Python REPL session: clear variables, imports, and worker background jobs (keeps last cwd and warm upstream MCP connections)."
+    ax_desc := "Zero-Python pure Axon AVX2 batch (0ms startup, supports $prev/$0..$9 refs & HTML->text fetch). Ops: read,read_many(paths/paths_from),head,tail,stat,create_file,write,edit,multi_edit,diff,mkdir,cp,mv,rm,glob,grep,find_symbols,ls,tree,sh,fetch,mcp_servers,mcp_search,mcp_describe,mcp_call,mcp_reload. " + summary
+    py_desc := "Persistent Python REPL (vars/imports/cwd) + 42 globals: files/fs,glob,grep,ls,tree,find_symbols,sh/sh_many,fetch/fetch_text/web_search/download/port_open,read_json/write_json/read_csv/sqlite_query,parallel/pmap/bg,mcp.*,tools_help."
+    rst_desc := "Reset Python state & bg jobs (keeps cwd & warm MCPs)."
 
     mut db := db_new(2048)
-    db_push_str(mut db, "{\"tools\":[{\"name\":\"py_exec\",\"description\":\"")
+    db_push_str(mut db, "{\"tools\":[{\"name\":\"ax_exec\",\"description\":\"")
+    jx_push_escaped(mut db, ax_desc)
+    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ops\":{\"description\":\"Op object or array: [{op,...}]\"},\"cwd\":{\"type\":\"string\"},\"max_output\":{\"type\":\"integer\",\"default\":24000}},\"required\":[\"ops\"]}},{\"name\":\"py_exec\",\"description\":\"")
     jx_push_escaped(mut db, py_desc)
-    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Python code to execute.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory (optional; persisted across subsequent calls in the session).\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (1-600, default 60).\",\"default\":60}},\"required\":[\"code\"]}},{\"name\":\"py_reset\",\"description\":\"")
+    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\",\"default\":60},\"max_output\":{\"type\":\"integer\",\"default\":24000}},\"required\":[\"code\"]}},{\"name\":\"py_reset\",\"description\":\"")
     jx_push_escaped(mut db, rst_desc)
     db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}")
     return db_take_str(move db)
 }
 
-fn _cm_format_worker_result(resp_line: str) -> str {
+fn _cm_format_worker_result(resp_line: str, max_chars: i64 = 24000) -> str {
     ok_exec := jx_obj_get_bool(resp_line, "ok", false)
     stdout_s := jx_obj_get_str(resp_line, "stdout")
     stderr_s := jx_obj_get_str(resp_line, "stderr")
@@ -146,7 +150,7 @@ fn _cm_format_worker_result(resp_line: str) -> str {
         db_push_byte(mut parts, 10)
         db_push_str(mut parts, err_s)
     }
-    return _cm_text_result(db_take_str(move parts), not ok_exec)
+    return _cm_text_result(db_take_str(move parts), not ok_exec, max_chars)
 }
 
 fn _cm_prewarm_mcp(mut hub: HbHub, selector: str) {
@@ -189,15 +193,15 @@ fn main() -> i32 {
         return cl_run_cli(api, self_exe, base_dir)
     }
 
-    // MCP stdio server mode
+    // MCP stdio server mode (lazy Python worker: 0ms/0MB Python overhead for pure-Axon ax_exec sessions)
+    px_timer_1ms(true)
     python_exe := _cm_find_python(api)
     mut last_cwd := sys_cwd()
     mut hub := hb_new(api, self_exe, path_join(base_dir, "server.py"))
     hb_reload(mut hub)
     mut br := hb_bridge_start(api) or HbBridge(ln = TcpListener(fd = -1, port = 0, api = NetApi(lib = 0, is_win = true, fn_socket = 0, fn_bind = 0, fn_listen = 0, fn_accept = 0, fn_connect = 0, fn_send = 0, fn_recv = 0, fn_sendto = 0, fn_recvfrom = 0, fn_setsockopt = 0, fn_close = 0, fn_gethostbyname = 0)), port = 0, token = "", client_fds = ibuf_new(2), rb_ptrs = ibuf_new(2), rb_lens = ibuf_new(2), rb_caps = ibuf_new(2))
 
-    // Pre-warm worker asynchronously right at server boot
-    mut worker := _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
+    mut worker := if str_eq(px_env_get(api, "CODE_MODE_PREWARM_PY"), "1") { _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br) } else { px_proc_empty() }
 
     prewarm_mcp := px_env_get(api, "CODE_MODE_PREWARM_MCP")
     if str_len(prewarm_mcp) > 0 {
@@ -231,11 +235,11 @@ fn main() -> i32 {
         if str_eq(method, "initialize") {
             req_proto := jx_obj_get_str(params, "protocolVersion")
             proto := if str_len(req_proto) > 0 { req_proto } else { "2025-06-18" }
-            instr := "Code Mode: batch multi-file reads, searches, edits, shell commands, HTTP fetches, and upstream MCP calls into a single `py_exec` script using parallel()/pmap()/sh_many()/mcp.parallel(). Call `tools_help()` for signatures or `mcp.search(query)` / `mcp.describe(tool)` for progressive MCP discovery. " + _cm_upstream_summary(hub, dll_exists)
+            instr := "Batch ops in `ax_exec` (pure Axon AVX2 + direct mcp_*; fastest) or `py_exec` (stateful Python + 42 tools). " + _cm_upstream_summary(hub, dll_exists)
             mut rdb := db_new(1024)
             db_push_str(mut rdb, "{\"protocolVersion\":\"")
             jx_push_escaped(mut rdb, proto)
-            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"3.0.0-axon\"},\"instructions\":\"")
+            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"3.1.0-axon\"},\"instructions\":\"")
             jx_push_escaped(mut rdb, instr)
             db_push_str(mut rdb, "\"}")
             px_stdout_write_line(api, _cm_rpc_ok(raw_id, db_take_str(move rdb)))
@@ -254,10 +258,21 @@ fn main() -> i32 {
         } else if str_eq(method, "tools/call") {
             tname := jx_obj_get_str(params, "name")
             targs := jx_obj_get_raw(params, "arguments")
-            if str_eq(tname, "py_reset") {
+            if str_eq(tname, "ax_exec") {
+                req_cwd := jx_obj_get_str(targs, "cwd")
+                if str_len(req_cwd) > 0 and not fs_is_dir(req_cwd) {
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(f"Directory does not exist: {req_cwd}", true)))
+                    continue
+                }
+                if str_len(req_cwd) > 0 { last_cwd = req_cwd }
+                mut max_out := jx_obj_get_i64(targs, "max_output", 24000)
+                if max_out < 1000 { max_out = 1000 }
+                if max_out > 100000 { max_out = 100000 }
+                ops_raw := jx_obj_get_raw(targs, "ops")
+                nx := nx_exec(mut hub, last_cwd, ops_raw, max_out)
+                px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(nx.text, not nx.ok_all, max_out)))
+            } else if str_eq(tname, "py_reset") {
                 px_proc_close(api, mut worker)
-                db_free(move worker.read_buf)
-                worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
                 px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Python session reset.", false)))
             } else if str_eq(tname, "py_exec") {
                 code := jx_obj_get_str(targs, "code")
@@ -275,6 +290,9 @@ fn main() -> i32 {
                 mut to_s := jx_obj_get_i64(targs, "timeout", 60)
                 if to_s < 1 { to_s = 1 }
                 if to_s > 600 { to_s = 600 }
+                mut max_out := jx_obj_get_i64(targs, "max_output", 24000)
+                if max_out < 1000 { max_out = 1000 }
+                if max_out > 100000 { max_out = 100000 }
 
                 if not px_proc_is_alive(api, mut worker) {
                     px_proc_close(api, mut worker)
@@ -290,13 +308,11 @@ fn main() -> i32 {
                 sent := px_proc_write_line(api, worker, db_take_str(move wreq))
                 if not sent {
                     px_proc_close(api, mut worker)
-                    db_free(move worker.read_buf)
-                    worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
                     px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Failed to send code to the Python worker.", true)))
                     continue
                 }
 
-                // Event-loop multiplex: instant <0.1ms spin for fast calls + select()-backed MCP bridge multiplexing
+                // Event-loop multiplex: adaptive spin + 1ms timer resolution + select()-backed MCP bridge
                 t_deadline := clock_ns() + to_s * 1000000000
                 mut got_line := false
                 mut timed_out := false
@@ -310,7 +326,6 @@ fn main() -> i32 {
                         break
                     }
                     if pk == -1 or not px_proc_is_alive(api, mut worker) {
-                        // Drain once more in case output arrived before exit
                         _ := px_proc_pump_nb(api, mut worker)
                         if px_proc_pop_line(mut worker, mut w_line) {
                             got_line = true
@@ -323,26 +338,23 @@ fn main() -> i32 {
                         timed_out = true
                         break
                     }
-                    if spin < 40 {
-                        hb_bridge_step(mut hub, mut br, 0)
-                        spin += 1
+                    if pk > 0 {
+                        spin = 0
+                    } else if spin < 2000 {
+                        if hb_bridge_step(mut hub, mut br, 0) > 0 { spin = 0 } else { spin += 1 }
                     } else {
-                        hb_bridge_step(mut hub, mut br, 2)
+                        if hb_bridge_step(mut hub, mut br, 1) > 0 { spin = 0 }
                     }
                 }
 
                 if got_line {
                     w_resp := db_to_str(w_line)
-                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_format_worker_result(w_resp)))
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_format_worker_result(w_resp, max_out)))
                 } else if timed_out {
                     px_proc_close(api, mut worker)
-                    db_free(move worker.read_buf)
-                    worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
                     px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(f"Timed out after {to_s}s. Python worker was stopped; session state was lost.", true)))
                 } else if worker_died {
                     px_proc_close(api, mut worker)
-                    db_free(move worker.read_buf)
-                    worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
                     px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Python worker exited unexpectedly.", true)))
                 }
             } else {
@@ -361,5 +373,6 @@ fn main() -> i32 {
     hb_bridge_stop(mut br)
     hb_close_all(mut hub)
     hb_free(move hub)
+    px_timer_1ms(false)
     return 0
 }
