@@ -1,87 +1,83 @@
-# Code Mode for Antigravity
+# Code Mode
 
-A native **Axon v1.2.1 (`-O3 --simd=avx2 --shield`)** MCP stdio host ([code-mode.exe](code-mode.exe)), **zero-Python native AVX2 executor (`ax_exec`)**, and **lazy-warmed persistent Python REPL (`py_exec` / `py_reset`)** implementing Cloudflare's Code Mode (progressive MCP discovery) + multi-step turn batching.
+**Zero-Python native AVX2 execution (`ax_exec`), a lazy-warmed persistent Python 3.11 REPL (`py_exec` / `py_reset`), and Cloudflare-style progressive MCP orchestration in one lightweight binary.**
 
-Instead of bloating context with dozens of MCP schemas or spawning subprocesses per action, agents use **3 tools** (`ax_exec`, `py_exec`, `py_reset`): **`ax_exec`** runs file/edit/search/shell/HTTP/`mcp_*` pipelines 100% natively in Pure Axon (**2.47 ms cold**, **0 Python processes**), while **`py_exec`** provides a persistent Python 3.11 runtime with **42 built-in tools**.
+Instead of flooding agent context with dozens of raw MCP tool schemas and paying an LLM round-trip per read, grep, or shell call, Code Mode exposes **3 tools** (`ax_exec`, `py_exec`, `py_reset`):
+
+- **`ax_exec`** runs file, search, edit, symbol extraction, shell, HTTP/HTML-to-text, and upstream MCP pipelines **100% natively in Pure Axon (`-O3 --simd=avx2 --shield`)** — **1.57 ms** cold start, **0 Python processes**, **$0/$prev pipeline chaining**.
+- **`py_exec` / `py_reset`** spins up a persistent Python 3.11 session **lazily on first Python call** with **42 zero-import built-in tools** for stateful transforms, AST analysis, SQLite, CSV, and multi-threaded `parallel`/`pmap`/`bg` orchestration.
+
+## Why Two Tiers?
+
+| Dimension | `ax_exec` (Pure Axon AVX2) | `py_exec` (Lazy Python REPL) |
+|---|---|---|
+| **Cold latency** | **1.57 ms** (0 Python startup) | **138.9 ms** first call (`0.2 ms` warm) |
+| **Runtime overhead** | In-process Win32 + AVX2 SIMD | Persistent pipe + keep-alive TCP bridge |
+| **Repo `grep` (`5x` on `std/**/*.ax`)** | **55.9 ms** (`11.2 ms/round`) | `108.8 ms` via AVX2 DLL (`319.7 ms` pure Python) |
+| **50 upstream MCP calls** | **62.6 ms** direct in-process | **63.7 ms** via `mcp.parallel` batch (`190.3 ms` sequential) |
+| **Best for** | File/edit/FS/grep/glob/`find_symbols`/`sh`/`fetch`/MCP batches & `$prev` chains | Loops, state across turns, `sqlite_query`, `read_csv`, `web_search`, `hash_file`, `bg` |
 
 ## Architecture
 
 ```text
-AI Agent (Antigravity / Claude Code / Cursor / Windsurf)
+Any MCP Client (Claude Code / Cursor / Windsurf / Antigravity / Zed / Codex / Cline)
    │  MCP stdio JSON-RPC 2.0 (ax_exec, py_exec, py_reset)
    ▼
-code-mode.exe  [100% Pure Axon v1.2.1, -O3 --simd=avx2 --shield]
-   ├── ax_exec (native_exec.ax) ──► Zero-Python AVX2 fs/grep/edit/sh/fetch + direct McpHub
-   ├── Win32 Pipe (lazy-spawn) ───► worker.py (persistent Python REPL, 42 built-ins)
-   │                                  ├── toolkit.py ──► core_ax/code_mode_core.dll (AVX2)
-   │                                  └── mcp_client.py (keep-alive TCP + batch frame)
-   └── Native McpHub + Schema Cache + JSON Minifier
-          ├── Stdio Upstreams (persistent pipes, lazy-spawned)
-          └── HTTP / HTTPS Upstreams (std::net + std::tls / SSE)
+code-mode.exe  [Pure Axon v1.2.1 · -O3 --simd=avx2 --shield · 782 KB]
+   ├── ax_exec (native_exec.ax + fast_fs.ax)
+   │     ├── Win32 UTF-16 + AVX2 traversal, grep, glob, head/tail, symbol outline
+   │     ├── $prev / $0..$9 pipeline substitution & automatic HTML-to-text cleaning
+   │     └── Direct in-process McpHub dispatch (0 Python, 0 TCP loopback)
+   │
+   ├── Win32 Pipe + 1ms Timer Loop (lazy-spawned on first py_exec)
+   │     └── worker.py (persistent session state + 42 built-in globals)
+   │           ├── toolkit.py ──► core_ax/code_mode_core.dll (25.6 KB AVX2)
+   │           └── mcp_client.py (keep-alive loopback TCP + single-frame batch)
+   │
+   └── Native McpHub + Fingerprint Schema Cache + JSON Minifier
+         ├── Stdio Upstreams (persistent pipes, lazy-spawned)
+         └── HTTP / HTTPS Upstreams (std::net + std::tls / SSE)
 ```
 
-## Measured Performance
+## Highlights & Token Efficiency
 
-Measured on Windows x64 (`axc 1.2.1-selfhosted -O3 --simd=avx2 --shield`, Python 3.11):
+- **34.5% Smaller Prompt Footprint:** `initialize` + `tools/list` + rule instructions total **2,241 bytes** (down from `3,421 bytes`), even with `ax_exec` included alongside `py_exec` and `py_reset`.
+- **Automatic Response Compaction:**
+  - `jx_minify` strips pretty-print whitespace from upstream MCP JSON payloads without altering values.
+  - `ax_exec` `fetch` strips `<script>`, `<style>`, `<svg>`, and HTML boilerplate automatically (pass `raw: true` for raw HTML).
+  - `grep` caps minified single-line noise (`> 280 chars`) while keeping exact file paths and line numbers.
+  - `max_output` defaults to `24,000` chars (configurable `1,000..100,000`) using newline-aligned head+tail truncation so bottom stack traces stay intact.
+- **Pipeline Chaining Without Python (`$prev` / `$0..$9`):** Chain `glob -> read_many(paths_from="$prev")` or `sh -> create_file` in a single `ax_exec` call.
+- **Fast `O(1)` Upstream Tool Lookup & Compact Discovery:** Cached tool schemas support zero-spawn `mcp_search` / `mcp_describe` and exact-name fast-path calls without re-parsing schema arrays.
 
-| Operation | Result |
-|---|---|
-| Cold `ax_exec` first call (0 Python processes) | **1.57 ms** (vs `295.6 ms` pre-v3.1 Python cold boot) |
-| Lazy `py_exec #1` / warm `py_exec #2` | **138.9 ms** / **0.2 ms** |
-| `ax_exec` 50 MCP calls (0 Python/TCP) / `mcp.parallel` batch | **62.6 ms** / **63.7 ms** (vs `190.3 ms` sequential) |
-| `ax_exec` `grep` (`std/**/*.ax`, `fast_fs` AVX2 vs `tk_grep`) | **11.2 ms/round** (`55.9 ms` / 5x) vs `42.6 ms` (**3.8x faster**) |
-| Token overhead (`init` + `tools/list` + `AGENTS.md`) | **2,241 bytes** (down from `3,421 bytes`, **-34.5%**) |
-| Default output cap (`max_output`) | **24,000 chars** middle-truncated (head+tail, configurable) |
+## Examples
 
-## Quick Start (Any AI Agent)
+### 1. Zero-Python Batch & Chaining (`ax_exec`)
 
-Preview detected agent configs and sibling upstream MCP servers without modifying any files:
-
-```powershell
-.\code-mode.exe --preview
+```json
+{
+  "cwd": "C:/path/to/repo",
+  "ops": [
+    {"op": "find_symbols", "path": "src"},
+    {"op": "glob", "pattern": "**/*.py"},
+    {"op": "read_many", "paths_from": "$prev", "end_line": 40},
+    {"op": "mcp_search", "query": "image"},
+    {"op": "fetch", "url": "https://example.com/docs"}
+  ]
+}
 ```
 
-One-command install into your agent(s) (creates `.bak-*` backups before editing):
+### 2. Stateful Python Workflow (`py_exec`)
 
-```powershell
-.\code-mode.exe --write              # Antigravity + plugin rules
-.\code-mode.exe --claude             # Claude Code (~/.claude.json)
-.\code-mode.exe --cursor             # Cursor (~/.cursor/mcp.json)
-.\code-mode.exe --windsurf           # Windsurf (~/.codeium/windsurf/mcp_config.json)
-.\code-mode.exe --all                # All detected agents at once
-.\code-mode.exe --print-json         # Generic JSON snippet for any MCP client (Cline, Zed, Codex, etc.)
-```
-
-### Cloudflare Zero-Schema-Bloat Mode (`--wrap-mcp`)
-
-Move all sibling MCP servers from your agent config into `~/.gemini/config/code-mode-upstreams.json` so the LLM only loads `py_exec` + `py_reset` and discovers everything else lazily via `mcp.*`:
-
-```powershell
-.\code-mode.exe --write --wrap-mcp
-```
-
-Restore original MCP entries anytime:
-
-```powershell
-.\code-mode.exe --unwrap-mcp
-```
-
-Restart your AI agent after installing.
-
-## Example: Multi-Step Workflow in One Turn
-
-All toolkit helpers and `mcp` are injected into Python builtins inside `py_exec` — no imports required:
+All **42 tools** and `mcp` are pre-injected into Python builtins — no imports needed:
 
 ```python
-# 1. Find & inspect files in parallel (prunes .git, node_modules, .venv, target, etc.)
 hits = grep("retry_limit", glob_filter="**/*.py")
 files = read_many(hits.files())
 
-# 2. Apply atomic multi-edit and run parallel checks
 multi_edit("src/client.py", [("retry_limit = 3", "retry_limit = 5")])
 checks = sh_many(["pytest -q", "ruff check src"])
 
-# 3. Progressive upstream MCP discovery & batched calls
 tools = mcp.search("image")
 results = mcp.parallel([
     ("omni-studio/ping", {}),
@@ -91,9 +87,21 @@ results = mcp.parallel([
 print({"hits": len(hits), "tests_ok": all(c.ok for c in checks), "mcp": len(results)})
 ```
 
-## Built-in API Inside `py_exec` (42 Tools)
+## Built-in Tool Reference
 
-| Group | Functions |
+### Inside `ax_exec` (26 Native Axon Ops)
+
+| Category | Ops |
+|---|---|
+| **Files & Inspect** | `read`, `read_many` (`paths` or `paths_from`), `head`, `tail`, `stat` |
+| **Create, Edit & FS** | `create_file`, `write`, `edit`, `multi_edit`, `diff`, `mkdir`, `cp`, `mv`, `rm` |
+| **Search & Symbols** | `glob`, `grep` (AVX2/regex), `find_symbols`, `ls`, `tree` |
+| **Shell & Web** | `sh`, `fetch` (auto HTML-to-text unless `raw: true`) |
+| **Upstream MCP** | `mcp_servers`, `mcp_search`, `mcp_describe`, `mcp_call`, `mcp_reload` |
+
+### Inside `py_exec` (42 Built-in Globals)
+
+| Category | Functions |
 |---|---|
 | **Read & Inspect (7)** | `read`, `read_many`, `read_bytes`, `head`, `tail`, `stat`, `hash_file` |
 | **Create, Edit & FS (10)** | `create_file`, `write`, `write_bytes`, `edit`, `multi_edit`, `diff`, `mkdir`, `cp`, `mv`, `rm` |
@@ -102,13 +110,44 @@ print({"hits": len(hits), "tests_ok": all(c.ok for c in checks), "mcp": len(resu
 | **Web & Network (5)** | `fetch`, `fetch_text`, `web_search`, `download`, `port_open` |
 | **Data & SQLite (4)** | `read_json`, `write_json`, `read_csv`, `sqlite_query` |
 | **Concurrency (3)** | `parallel(*fns)`, `pmap(fn, items)`, `bg.run` / `bg.status` / `bg.wait` / `bg.kill` |
-| **Upstream MCP (1)** | `mcp.servers()`, `mcp.search(query)`, `mcp.describe(target, tool)`, `mcp.call(server, tool, **kw)`, `mcp.parallel(calls)`, `mcp.<server>.<tool>(**kw)`, `mcp.reload()` |
+| **Upstream MCP (1)** | `mcp.servers()`, `mcp.search()`, `mcp.describe()`, `mcp.call()`, `mcp.parallel()`, `mcp.<server>.<tool>()`, `mcp.reload()` |
 | **Help (1)** | `tools_help()` / `tools_help("web_search")` |
 
-### Environment Variables
+## Quick Start (Any AI Agent)
+
+Preview detected agent configs and upstream MCP servers without modifying files:
+
+```powershell
+.\code-mode.exe --preview
+```
+
+Install automatically (creates `.bak-*` backups before writing):
+
+```powershell
+.\code-mode.exe --all          # All detected agents (Claude Code, Cursor, Windsurf, Antigravity)
+.\code-mode.exe --claude       # Claude Code (~/.claude.json)
+.\code-mode.exe --cursor       # Cursor (~/.cursor/mcp.json)
+.\code-mode.exe --windsurf     # Windsurf (~/.codeium/windsurf/mcp_config.json)
+.\code-mode.exe --write        # Gemini / Antigravity (~/.gemini/config/mcp_config.json + plugin rules)
+.\code-mode.exe --print-json   # Generic MCP JSON snippet (Cline, Zed, Codex, etc.)
+```
+
+### Zero-Schema-Bloat Proxy Mode (`--wrap-mcp`)
+
+Move all sibling MCP server entries out of your client config into `~/.gemini/config/code-mode-upstreams.json` so your agent only loads `ax_exec`, `py_exec`, and `py_reset`, discovering everything else via `mcp_search` / `mcp.search`:
+
+```powershell
+.\code-mode.exe --write --wrap-mcp
+.\code-mode.exe --unwrap-mcp   # Restore original config entries anytime
+```
+
+Restart your AI client after installing.
+
+## Environment Variables
 
 - `CODE_MODE_MCP_CONFIG` — custom upstream MCP config path(s) (`;`-separated) or inline JSON.
 - `CODE_MODE_PREWARM_MCP` — set `1` (or comma-separated server names) to pre-connect upstream MCP servers at startup.
+- `CODE_MODE_PREWARM_PY` — set `1` to eagerly pre-spawn `worker.py` at boot (default is lazy-spawn on first `py_exec`).
 - `CODE_MODE_MCP_CACHE` — set `0` to disable disk schema caching (`~/.gemini/config/code-mode-mcp-cache.json`).
 - `CODE_MODE_DISABLE_AXON` — set `1` to force pure-Python fallback instead of `core_ax/code_mode_core.dll`.
 - `CODE_MODE_PYTHON` — explicit `python.exe` path for `worker.py`.
@@ -120,17 +159,17 @@ code-mode.exe             Compiled Axon v1.2.1 MCP host & CLI installer (win-x64
 axon.toml / axon.lock     Axon project manifest & lockfile
 src_ax/                   Pure Axon host sources (main, hub, native_exec, fast_fs, proc, jsonx, cli)
 core_ax/                  Axon native AVX2 DLL core (code_mode_core.ax/.dll + ax_native.py)
-worker.py                 Minimal persistent Python REPL subprocess
-toolkit.py                42-tool lazy-import built-in toolkit + Axon DLL dispatch
-mcp_client.py             Thin worker-side keep-alive + batch proxy to Axon McpHub
-plugin/                   Antigravity plugin metadata & compact AGENTS.md rules
-test_client.py            End-to-end integration test suite
+worker.py                 Minimal persistent Python REPL subprocess (lazy-warmed)
+toolkit.py                42-tool lazy-import built-in Python toolkit + Axon DLL dispatch
+mcp_client.py             Worker-side keep-alive + batch TCP proxy to Axon McpHub
+plugin/                   Optional client plugin metadata & compact AGENTS.md guidance
+test_client.py            End-to-end MCP, AVX2 toolkit, hub, and installer test suite
 ```
 
 ## Build & Verify
 
 ```powershell
-# Verify and build native Axon host
+# Verify, test, and build native Axon host (AVX2 + @shield)
 axc check --json src_ax/main.ax
 axc test src_ax/hub.ax -O3 --simd=avx2 --shield
 axc build src_ax/main.ax -O3 --simd=avx2 --shield -o code-mode.exe
@@ -139,15 +178,15 @@ axc build src_ax/main.ax -O3 --simd=avx2 --shield -o code-mode.exe
 axc check --json core_ax/code_mode_core.ax
 axc build core_ax/code_mode_core.ax -O3 --shared --simd=avx2 --shield -o core_ax/code_mode_core.dll
 
-# Run full end-to-end tests (without writing __pycache__)
+# Run full integration suite (without writing __pycache__)
 python -B -u test_client.py
 ```
 
 ## Security
 
-- **Axon `@shield` Hardening:** Both `code-mode.exe` (`13` `@shield` hardened functions) and `core_ax/code_mode_core.dll` (`4` `@shield` hardened functions) are compiled with `-O3 --shield` (`.text` MAC integrity check, signed integer overflow traps, Perceus 0-GC, and `E0502` taint verification).
-- **Bridge Auth:** The local TCP bridge (`127.0.0.1`) is authenticated with a per-session 256-bit CSPRNG token (`BCryptGenRandom` + constant-time `ct_eq_str`) and stripped from child shell environments.
-- **Execution Boundary:** `py_exec` runs Python with your current OS user permissions (not an isolated sandbox). Use only in trusted workspaces.
+- **Axon `@shield` Hardening:** `code-mode.exe` (`12` `@shield` functions across `src_ax/`) and `core_ax/code_mode_core.dll` (`3` `@shield` functions) are compiled with `-O3 --simd=avx2 --shield` (`.text` MAC integrity verification, integer overflow traps, Perceus 0-GC, and `E0502` taint tracking).
+- **Bridge Auth:** Loopback TCP IPC (`127.0.0.1`) is authenticated via per-session 256-bit CSPRNG token (`BCryptGenRandom` + constant-time `ct_eq_str`), stripped from child shell environments.
+- **Execution Boundary:** `ax_exec` and `py_exec` execute with the host OS permissions of the launching user rather than a container sandbox. Use only in trusted workspaces.
 
 ## License
 
