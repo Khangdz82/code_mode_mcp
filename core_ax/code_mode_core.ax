@@ -139,6 +139,12 @@ fn _tolower(b: i64) -> i64 {
     return b
 }
 
+@no_alloc
+fn _toupper(b: i64) -> i64 {
+    if b >= 97 and b <= 122 { return b - 32 }
+    return b
+}
+
 unsafe fn _find_byte_swar(buf: i64, n: i64, start: i64, target: i64) -> i64 {
     if start >= n { return -1 }
     if n - start >= 32 {
@@ -154,6 +160,35 @@ unsafe fn _find_byte_swar(buf: i64, n: i64, start: i64, target: i64) -> i64 {
     return -1
 }
 
+unsafe fn _count_nl_avx2(buf: i64, start: i64, end_i: i64) -> i64 {
+    len := end_i - start
+    if len <= 0 { return 0 }
+    if len >= 32 { return simd_count_byte(buf + start, len, 10) }
+    mut c := 0
+    mut i := start
+    while i < end_i {
+        if ptr_read_u8(buf, i) == 10 { c += 1 }
+        i += 1
+    }
+    return c
+}
+
+unsafe fn _rfind_nl_avx2(buf: i64, lo: i64, hi: i64) -> i64 {
+    mut p := hi
+    while p - 32 >= lo {
+        base := p - 32
+        m := simd_eq_mask32(buf + base, 10) & 0xFFFFFFFF
+        if m != 0 { return base + (63 - clz64(m)) }
+        p = base
+    }
+    p -= 1
+    while p >= lo {
+        if ptr_read_u8(buf, p) == 10 { return p }
+        p -= 1
+    }
+    return -1
+}
+
 unsafe fn _find_bytes_swar(buf: i64, blen: i64, start: i64, pat: i64, plen: i64, icase: bool) -> i64 {
     if plen <= 0 or start + plen > blen { return -1 }
     p0_raw := ptr_read_u8(pat, 0)
@@ -161,14 +196,14 @@ unsafe fn _find_bytes_swar(buf: i64, blen: i64, start: i64, pat: i64, plen: i64,
         return _find_byte_swar(buf, blen, start, p0_raw)
     }
     limit := blen - plen
+    limit1 := limit + 1
     mut i := start
     if not icase {
         plast := ptr_read_u8(pat, plen - 1)
-        limit1 := limit + 1
         while i + 32 <= limit1 {
-            m1 := simd_eq_mask32(buf + i, p0_raw)
+            m1 := simd_eq_mask32(buf + i, p0_raw) & 0xFFFFFFFF
             if m1 != 0 {
-                m2 := simd_eq_mask32(buf + i + plen - 1, plast)
+                m2 := simd_eq_mask32(buf + i + plen - 1, plast) & 0xFFFFFFFF
                 mut m := m1 & m2
                 while m != 0 {
                     cand := i + ctz64(m)
@@ -189,15 +224,51 @@ unsafe fn _find_bytes_swar(buf: i64, blen: i64, start: i64, pat: i64, plen: i64,
             i += 1
         }
     } else {
-        p0 := _tolower(p0_raw)
-        while i <= limit {
-            if _tolower(ptr_read_u8(buf, i)) == p0 {
-                mut j := 1
-                while j < plen {
-                    if _tolower(ptr_read_u8(buf, i + j)) != _tolower(ptr_read_u8(pat, j)) { break }
-                    j += 1
+        p0_lo := _tolower(p0_raw)
+        p0_hi := _toupper(p0_raw)
+        p0_diff := p0_lo != p0_hi
+        if plen == 1 {
+            if not p0_diff { return _find_byte_swar(buf, blen, start, p0_lo) }
+            while i + 32 <= blen {
+                m := (simd_eq_mask32(buf + i, p0_lo) | simd_eq_mask32(buf + i, p0_hi)) & 0xFFFFFFFF
+                if m != 0 { return i + ctz64(m) }
+                i += 32
+            }
+            while i < blen {
+                b := ptr_read_u8(buf, i)
+                if b == p0_lo or b == p0_hi { return i }
+                i += 1
+            }
+            return -1
+        }
+        pl_raw := ptr_read_u8(pat, plen - 1)
+        pl_lo := _tolower(pl_raw)
+        pl_hi := _toupper(pl_raw)
+        pl_diff := pl_lo != pl_hi
+        while i + 32 <= limit1 {
+            m1 := (if p0_diff { simd_eq_mask32(buf + i, p0_lo) | simd_eq_mask32(buf + i, p0_hi) } else { simd_eq_mask32(buf + i, p0_lo) }) & 0xFFFFFFFF
+            if m1 != 0 {
+                m2 := (if pl_diff { simd_eq_mask32(buf + i + plen - 1, pl_lo) | simd_eq_mask32(buf + i + plen - 1, pl_hi) } else { simd_eq_mask32(buf + i + plen - 1, pl_lo) }) & 0xFFFFFFFF
+                mut m := m1 & m2
+                while m != 0 {
+                    cand := i + ctz64(m)
+                    mut j := 1
+                    while j + 1 < plen and _tolower(ptr_read_u8(buf, cand + j)) == _tolower(ptr_read_u8(pat, j)) { j += 1 }
+                    if j + 1 >= plen { return cand }
+                    m = m & (m - 1)
                 }
-                if j == plen { return i }
+            }
+            i += 32
+        }
+        while i <= limit {
+            b0 := ptr_read_u8(buf, i)
+            if b0 == p0_lo or b0 == p0_hi {
+                bl := ptr_read_u8(buf, i + plen - 1)
+                if bl == pl_lo or bl == pl_hi {
+                    mut j := 1
+                    while j + 1 < plen and _tolower(ptr_read_u8(buf, i + j)) == _tolower(ptr_read_u8(pat, j)) { j += 1 }
+                    if j + 1 >= plen { return i }
+                }
             }
             i += 1
         }
@@ -264,6 +335,7 @@ fn ax_scan(args_ptr: i64) -> i64 {
     f_mb := dll_sym(k32, "MultiByteToWideChar")
     f_wc := dll_sym(k32, "WideCharToMultiByte")
     f_ff := dll_sym(k32, "FindFirstFileW")
+    f_ffex := dll_sym(k32, "FindFirstFileExW")
     f_fn := dll_sym(k32, "FindNextFileW")
     f_fc := dll_sym(k32, "FindClose")
     f_cf := dll_sym(k32, "CreateFileW")
@@ -302,9 +374,21 @@ fn ax_scan(args_ptr: i64) -> i64 {
         _ := _to_wide(pat_c, str_len(pat_dir), f_mb, av, wbuf, 4096)
         mem_free_aligned(pat_c)
 
-        ptr_write_i64(av, 0, wbuf)
-        ptr_write_i64(av, 1, fdata)
-        hfind := c_call_v(f_ff, 2, av)
+        mut hfind := -1
+        if f_ffex != 0 {
+            ptr_write_i64(av, 0, wbuf)
+            ptr_write_i64(av, 1, 1) // FindExInfoBasic
+            ptr_write_i64(av, 2, fdata)
+            ptr_write_i64(av, 3, 0)
+            ptr_write_i64(av, 4, 0)
+            ptr_write_i64(av, 5, 2) // FIND_FIRST_EX_LARGE_FETCH
+            hfind = c_call_v(f_ffex, 6, av)
+        }
+        if hfind == -1 or hfind == 0xFFFFFFFFFFFFFFFF {
+            ptr_write_i64(av, 0, wbuf)
+            ptr_write_i64(av, 1, fdata)
+            hfind = c_call_v(f_ff, 2, av)
+        }
         if hfind != -1 and hfind != 0xFFFFFFFFFFFFFFFF {
             mut more := true
             while more and hits < max_results {
@@ -332,6 +416,10 @@ fn ax_scan(args_ptr: i64) -> i64 {
                                 _ob_push_byte(mut ob, 10)
                                 hits += 1
                             } else {
+                                sz_hi := ptr_read_u8(fdata, 28) | (ptr_read_u8(fdata, 29) << 8) | (ptr_read_u8(fdata, 30) << 16) | (ptr_read_u8(fdata, 31) << 24)
+                                sz_lo := ptr_read_u8(fdata, 32) | (ptr_read_u8(fdata, 33) << 8) | (ptr_read_u8(fdata, 34) << 16) | (ptr_read_u8(fdata, 35) << 24)
+                                fsz := (sz_hi << 32) | (sz_lo & 0xFFFFFFFF)
+                                if fsz > 0 and fsz <= 67108864 {
                                 full_path := f"{cur_dir}\\{name_str}"
                                 fc := ffi_cstr(full_path)
                                 _ := _to_wide(fc, str_len(full_path), f_mb, av, wbuf, 4096)
@@ -345,12 +433,7 @@ fn ax_scan(args_ptr: i64) -> i64 {
                                 ptr_write_i64(av, 6, 0)
                                 hf := c_call_v(f_cf, 7, av)
                                 if hf != -1 and hf != 0xFFFFFFFFFFFFFFFF {
-                                    ptr_write_i64(fsize_box, 0, 0)
-                                    ptr_write_i64(av, 0, hf)
-                                    ptr_write_i64(av, 1, fsize_box)
-                                    ok_sz := (c_call_v(f_gs, 2, av) & 0xFFFFFFFF) != 0
-                                    fsz := ptr_read_i64(fsize_box, 0)
-                                    if ok_sz and fsz > 0 and fsz <= 67108864 {
+                                    if true {
                                         first_req := fsz if fsz <= 262144 else 4096
                                         ptr_write_i64(nread_box, 0, 0)
                                         ptr_write_i64(av, 0, hf)
@@ -373,14 +456,17 @@ fn ax_scan(args_ptr: i64) -> i64 {
                                                     }
                                                 }
                                                 if fsz + 8 <= file_cap {
-                                                    ptr_write_i64(nread_box, 0, 0)
-                                                    ptr_write_i64(av, 0, hf)
-                                                    ptr_write_i64(av, 1, file_buf + hn)
-                                                    ptr_write_i64(av, 2, fsz - hn)
-                                                    ptr_write_i64(av, 3, nread_box)
-                                                    ptr_write_i64(av, 4, 0)
-                                                    if (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) != 0 {
-                                                        total_nr = hn + (ptr_read_i64(nread_box, 0) & 0xFFFFFFFF)
+                                                    while total_nr < fsz {
+                                                        ptr_write_i64(nread_box, 0, 0)
+                                                        ptr_write_i64(av, 0, hf)
+                                                        ptr_write_i64(av, 1, file_buf + total_nr)
+                                                        ptr_write_i64(av, 2, fsz - total_nr)
+                                                        ptr_write_i64(av, 3, nread_box)
+                                                        ptr_write_i64(av, 4, 0)
+                                                        if (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+                                                        nr_c := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                                                        if nr_c <= 0 { break }
+                                                        total_nr += nr_c
                                                     }
                                                 }
                                             }
@@ -396,17 +482,16 @@ fn ax_scan(args_ptr: i64) -> i64 {
                                                     mut line_start := 0
                                                     mut mpos := first_m
                                                     while mpos >= 0 and hits < max_results {
-                                                        while scan_i < mpos {
-                                                            if ptr_read_u8(file_buf, scan_i) == 10 {
-                                                                lineno += 1
-                                                                line_start = scan_i + 1
+                                                        if mpos > scan_i {
+                                                            dc := _count_nl_avx2(file_buf, scan_i, mpos)
+                                                            if dc > 0 {
+                                                                lineno += dc
+                                                                line_start = _rfind_nl_avx2(file_buf, scan_i, mpos) + 1
                                                             }
-                                                            scan_i += 1
+                                                            scan_i = mpos
                                                         }
-                                                        mut line_end := mpos
-                                                        while line_end < total_nr and ptr_read_u8(file_buf, line_end) != 10 {
-                                                            line_end += 1
-                                                        }
+                                                        nl_pos := _find_byte_swar(file_buf, total_nr, mpos, 10)
+                                                        line_end := if nl_pos < 0 { total_nr } else { nl_pos }
                                                         mut clean_end := line_end
                                                         if clean_end > line_start and ptr_read_u8(file_buf, clean_end - 1) == 13 {
                                                             clean_end -= 1
@@ -419,7 +504,10 @@ fn ax_scan(args_ptr: i64) -> i64 {
                                                         _ob_push_byte(mut ob, 10)
                                                         hits += 1
                                                         if line_end >= total_nr { break }
-                                                        mpos = _find_bytes_swar(file_buf, total_nr, line_end + 1, pat_ptr, pat_len, icase)
+                                                        scan_i = line_end + 1
+                                                        line_start = scan_i
+                                                        lineno += 1
+                                                        mpos = _find_bytes_swar(file_buf, total_nr, scan_i, pat_ptr, pat_len, icase)
                                                     }
                                                 }
                                             }
@@ -427,6 +515,7 @@ fn ax_scan(args_ptr: i64) -> i64 {
                                     }
                                     ptr_write_i64(av, 0, hf)
                                     _ := c_call_v(f_ch, 1, av)
+                                }
                                 }
                             }
                         }
@@ -512,43 +601,76 @@ fn ax_read_slice(args_ptr: i64) -> i64 {
     mut ob := _ob_new(4096)
 
     if ok_sz and fsz > 0 and fsz <= 134217728 {
-        fbuf := mem_alloc_aligned(fsz + 16)
-        ptr_write_i64(nread_box, 0, 0)
-        ptr_write_i64(av, 0, hf)
-        ptr_write_i64(av, 1, fbuf)
-        ptr_write_i64(av, 2, fsz)
-        ptr_write_i64(av, 3, nread_box)
-        ptr_write_i64(av, 4, 0)
-        ok_rd := (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) != 0
-        nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
-        if ok_rd and nr > 0 {
-            mut pos := 0
-            mut cur_line := 1
-            while cur_line < start_line and pos < nr {
-                nl := _find_byte_swar(fbuf, nr, pos, 10)
-                if nl < 0 { pos = nr; break }
-                pos = nl + 1
-                cur_line += 1
+        mut fcap := if end_line > 0 and fsz > 262144 { 262144 } else { fsz + 64 }
+        mut fbuf := mem_alloc_aligned(fcap)
+        mut total_nr := 0
+        if fbuf != 0 {
+            if end_line > 0 and fsz > 262144 {
+                mut nl_seen := 0
+                while total_nr < fsz and nl_seen < end_line {
+                    if total_nr + 65536 + 64 > fcap {
+                        mut ncap := fcap * 2
+                        if ncap < total_nr + 65536 + 64 { ncap = total_nr + 65536 + 64 }
+                        nf := mem_alloc_aligned(ncap)
+                        if nf == 0 { break }
+                        if total_nr > 0 { mem_copy(nf, fbuf, total_nr) }
+                        mem_free_aligned(fbuf)
+                        fbuf = nf
+                        fcap = ncap
+                    }
+                    rem := fsz - total_nr
+                    req := if rem > 65536 { 65536 } else { rem }
+                    ptr_write_i64(nread_box, 0, 0)
+                    ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf + total_nr)
+                    ptr_write_i64(av, 2, req); ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+                    if (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+                    nr_c := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                    if nr_c <= 0 { break }
+                    nl_seen += _count_nl_avx2(fbuf, total_nr, total_nr + nr_c)
+                    total_nr += nr_c
+                }
+            } else {
+                while total_nr < fsz {
+                    rem := fsz - total_nr
+                    req := if rem > 16777216 { 16777216 } else { rem }
+                    ptr_write_i64(nread_box, 0, 0)
+                    ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf + total_nr)
+                    ptr_write_i64(av, 2, req); ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+                    if (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+                    nr_c := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                    if nr_c <= 0 { break }
+                    total_nr += nr_c
+                }
             }
-            if pos < nr and cur_line == start_line {
-                if not numbered and end_line <= 0 {
-                    _ob_push_raw(mut ob, fbuf + pos, nr - pos)
-                } else {
-                    while pos < nr and (end_line <= 0 or cur_line <= end_line) {
-                        nl := _find_byte_swar(fbuf, nr, pos, 10)
-                        next_pos := (nl + 1) if nl >= 0 else nr
-                        if numbered {
-                            _ob_push_i64(mut ob, cur_line)
-                            _ob_push_str(mut ob, ": ")
+            if total_nr > 0 {
+                mut pos := 0
+                mut cur_line := 1
+                while cur_line < start_line and pos < total_nr {
+                    nl := _find_byte_swar(fbuf, total_nr, pos, 10)
+                    if nl < 0 { pos = total_nr; break }
+                    pos = nl + 1
+                    cur_line += 1
+                }
+                if pos < total_nr and cur_line == start_line {
+                    if not numbered and end_line <= 0 {
+                        _ob_push_raw(mut ob, fbuf + pos, total_nr - pos)
+                    } else {
+                        while pos < total_nr and (end_line <= 0 or cur_line <= end_line) {
+                            nl := _find_byte_swar(fbuf, total_nr, pos, 10)
+                            next_pos := (nl + 1) if nl >= 0 else total_nr
+                            if numbered {
+                                _ob_push_i64(mut ob, cur_line)
+                                _ob_push_str(mut ob, ": ")
+                            }
+                            _ob_push_raw(mut ob, fbuf + pos, next_pos - pos)
+                            pos = next_pos
+                            cur_line += 1
                         }
-                        _ob_push_raw(mut ob, fbuf + pos, next_pos - pos)
-                        pos = next_pos
-                        cur_line += 1
                     }
                 }
             }
+            mem_free_aligned(fbuf)
         }
-        mem_free_aligned(fbuf)
     }
 
     ptr_write_i64(av, 0, hf)
@@ -579,6 +701,7 @@ fn ax_head_tail(args_ptr: i64) -> i64 {
     f_cf := dll_sym(k32, "CreateFileW")
     f_gs := dll_sym(k32, "GetFileSizeEx")
     f_rf := dll_sym(k32, "ReadFile")
+    f_sfp := dll_sym(k32, "SetFilePointerEx")
     f_ch := dll_sym(k32, "CloseHandle")
     if f_mb == 0 or f_cf == 0 or f_gs == 0 or f_rf == 0 or f_ch == 0 { return -2 }
 
@@ -628,30 +751,72 @@ fn ax_head_tail(args_ptr: i64) -> i64 {
                 }
                 mem_free_aligned(cbuf)
             } else {
-                fbuf := mem_alloc_aligned(fsz + 16)
-                ptr_write_i64(nread_box, 0, 0)
-                ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf)
-                ptr_write_i64(av, 2, fsz); ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
-                ok_r := (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) != 0
-                nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
-                if ok_r and nr > 0 {
-                    mut i := nr - 1
-                    if ptr_read_u8(fbuf, i) == 10 { i -= 1 }
-                    mut seen := 0
-                    mut start := 0
-                    while i >= 0 {
-                        if ptr_read_u8(fbuf, i) == 10 {
-                            seen += 1
-                            if seen >= n_lines {
-                                start = i + 1
-                                break
+                // Backward 64KB chunk seek via SetFilePointerEx + AVX2 newline count/rfind (O(tail) I/O!)
+                mut win_start := fsz
+                mut seen_nl := 0
+                mut skipped_last_nl := false
+                if f_sfp != 0 and fsz > 65536 {
+                    cbuf := mem_alloc_aligned(65536)
+                    if cbuf != 0 {
+                        while win_start > 0 and seen_nl <= n_lines {
+                            chunk_len := if win_start > 65536 { 65536 } else { win_start }
+                            win_start -= chunk_len
+                            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, win_start); ptr_write_i64(av, 2, 0); ptr_write_i64(av, 3, 0)
+                            _ := c_call_v(f_sfp, 4, av)
+                            ptr_write_i64(nread_box, 0, 0)
+                            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, cbuf)
+                            ptr_write_i64(av, 2, chunk_len); ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+                            if (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+                            nr_c := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                            if nr_c <= 0 { break }
+                            mut eff_end := nr_c
+                            if not skipped_last_nl {
+                                skipped_last_nl = true
+                                if eff_end > 0 and ptr_read_u8(cbuf, eff_end - 1) == 10 { eff_end -= 1 }
                             }
+                            seen_nl += _count_nl_avx2(cbuf, 0, eff_end)
                         }
-                        i -= 1
+                        mem_free_aligned(cbuf)
+                        ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, win_start); ptr_write_i64(av, 2, 0); ptr_write_i64(av, 3, 0)
+                        _ := c_call_v(f_sfp, 4, av)
+                    } else {
+                        win_start = 0
                     }
-                    _ob_push_raw(mut ob, fbuf + start, nr - start)
+                } else {
+                    win_start = 0
                 }
-                mem_free_aligned(fbuf)
+
+                tail_bytes := fsz - win_start
+                fbuf := mem_alloc_aligned(tail_bytes + 64)
+                if fbuf != 0 {
+                    mut got := 0
+                    while got < tail_bytes {
+                        rem := tail_bytes - got
+                        req := if rem > 16777216 { 16777216 } else { rem }
+                        ptr_write_i64(nread_box, 0, 0)
+                        ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf + got)
+                        ptr_write_i64(av, 2, req); ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+                        if (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+                        nr_c := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                        if nr_c <= 0 { break }
+                        got += nr_c
+                    }
+                    if got > 0 {
+                        mut hi := got
+                        if ptr_read_u8(fbuf, hi - 1) == 10 { hi -= 1 }
+                        mut need := n_lines
+                        mut start_off := 0
+                        while need > 0 and hi > 0 {
+                            prev := _rfind_nl_avx2(fbuf, 0, hi)
+                            if prev < 0 { start_off = 0; break }
+                            need -= 1
+                            if need == 0 { start_off = prev + 1; break }
+                            hi = prev
+                        }
+                        _ob_push_raw(mut ob, fbuf + start_off, got - start_off)
+                    }
+                    mem_free_aligned(fbuf)
+                }
             }
         }
     }

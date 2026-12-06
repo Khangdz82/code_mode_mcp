@@ -1,0 +1,1844 @@
+// Ripgrep-Grade AVX2 Regex Planner, Multi-Literal Rare-Byte SIMD Engine & Zero-Alloc Raw VM (`src_ax/fast_rx.ax`).
+// 100% line-accurate regex & literal matching directly over raw file buffers with zero per-line heap allocations.
+
+use std::os
+use std::str
+use std::ds
+use std::regex
+use src_ax::jsonx
+
+// Plan modes:
+//   0 = PLAN_INVALID
+//   1 = PLAN_SINGLE_LIT
+//   2 = PLAN_ANCHORED_LIT
+//   3 = PLAN_MULTI_LIT
+//   4 = PLAN_REGEX_PREFILTER
+//   5 = PLAN_REGEX_RAW
+//   6 = PLAN_EMPTY_NOOP
+struct RxPlan {
+    mode: i64
+    ignore_case: bool
+    need_verify: bool
+    all_start_anchored: bool
+    n_count: i64
+    n_buf: i64
+    n_meta: i64
+    u_count: i64
+    u_bytes: i64
+    b_head: i64
+    b_nodes: i64
+    bm0: i64
+    bm1: i64
+    bm2: i64
+    bm3: i64
+    rx: Regex
+}
+
+@no_alloc
+fn _rxp_lower(b: i64) -> i64 {
+    if b >= 65 and b <= 90 { return b + 32 }
+    return b
+}
+
+@no_alloc
+fn _rxp_upper(b: i64) -> i64 {
+    if b >= 97 and b <= 122 { return b - 32 }
+    return b
+}
+
+@no_alloc
+fn _rxp_is_alpha(b: i64) -> bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+}
+
+// Empirical source-code byte rarity rank (lower = rarer/better AVX2 anchor byte).
+@no_alloc
+fn _rxp_byte_rank(b: i64, icase: bool) -> i64 {
+    mut r := 20
+    if b < 32 or b >= 127 { r = 2 }
+    else if b == 32 { r = 95 }
+    else if b == 101 or b == 116 or b == 97 or b == 105 or b == 110 or b == 111 or b == 115 or b == 114 { r = 45 } // e t a i n o s r
+    else if b == 108 or b == 99 or b == 100 or b == 117 or b == 112 or b == 102 { r = 30 } // l c d u p f
+    else if b == 109 or b == 104 or b == 103 or b == 98 { r = 18 } // m h g b
+    else if b == 121 or b == 119 or b == 118 or b == 107 { r = 8 } // y w v k
+    else if b == 122 or b == 113 or b == 120 or b == 106 { r = 3 } // z q x j
+    else if b == 95 { r = 38 } // '_' is very common in snake_case identifiers!
+    else if b == 40 or b == 41 or b == 44 or b == 46 or b == 58 or b == 59 { r = 35 } // ( ) , . : ;
+    else if b >= 65 and b <= 90 {
+        // Uppercase letters are rare in case-sensitive code
+        if b == 84 or b == 69 or b == 83 or b == 65 { r = 14 }
+        else if b == 90 or b == 81 or b == 88 or b == 74 { r = 2 }
+        else { r = 7 }
+    } else if b >= 48 and b <= 57 { r = 10 } // digits
+    else { r = 5 } // rare punctuation: @ # $ % ^ & ~ ? ! [ ] { } < > + * / = - \ |
+    if icase and _rxp_is_alpha(b) { r += 12 }
+    return r
+}
+
+@no_alloc
+fn _rxp_bm_has(w0: i64, w1: i64, w2: i64, w3: i64, ch: i64) -> bool {
+    if ch < 128 {
+        if ch < 64 { return ((w0 >> ch) & 1) != 0 }
+        return ((w1 >> (ch - 64)) & 1) != 0
+    }
+    if ch < 192 { return ((w2 >> (ch - 128)) & 1) != 0 }
+    return ((w3 >> (ch - 192)) & 1) != 0
+}
+
+// --- AVX2 Primitives ---
+
+unsafe fn rxp_find_byte_avx2(buf: i64, n: i64, start: i64, target: i64) -> i64 {
+    if start >= n { return -1 }
+    t := target & 255
+    if n - start >= 32 {
+        r := simd_find_byte(buf + start, n - start, t)
+        return if r < 0 { -1 } else { start + r }
+    }
+    mut i := start
+    while i < n {
+        if ptr_read_u8(buf, i) == t { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Count newlines in [start, end) using hardware AVX2 simd_count_byte.
+unsafe fn rxp_count_nl_avx2(buf: i64, start: i64, end_i: i64) -> i64 {
+    len := end_i - start
+    if len <= 0 { return 0 }
+    if len >= 32 { return simd_count_byte(buf + start, len, 10) }
+    mut c := 0
+    mut i := start
+    while i < end_i {
+        if ptr_read_u8(buf, i) == 10 { c += 1 }
+        i += 1
+    }
+    return c
+}
+
+// Find last '\n' strictly in [lo, hi), or -1 if none (reverse 32-byte AVX2 chunks + clz64).
+unsafe fn rxp_rfind_nl_avx2(buf: i64, lo: i64, hi: i64) -> i64 {
+    mut p := hi
+    while p - 32 >= lo {
+        base := p - 32
+        m := simd_eq_mask32(buf + base, 10) & 0xFFFFFFFF
+        if m != 0 {
+            hi_bit := 63 - clz64(m)
+            return base + hi_bit
+        }
+        p = base
+    }
+    p -= 1
+    while p >= lo {
+        if ptr_read_u8(buf, p) == 10 { return p }
+        p -= 1
+    }
+    return -1
+}
+
+// AVX2 Mula 2-byte substring search — BOTH case-sensitive AND case-insensitive!
+unsafe fn rxp_find_substr_avx2(buf: i64, blen: i64, start: i64, pat: i64, plen: i64, icase: bool) -> i64 {
+    if plen <= 0 or start < 0 or start + plen > blen { return -1 }
+    p0_raw := ptr_read_u8(pat, 0)
+    if plen == 1 {
+        if not icase or not _rxp_is_alpha(p0_raw) {
+            return rxp_find_byte_avx2(buf, blen, start, p0_raw)
+        }
+        lo0 := _rxp_lower(p0_raw)
+        hi0 := _rxp_upper(p0_raw)
+        mut i := start
+        while i + 32 <= blen {
+            m := (simd_eq_mask32(buf + i, lo0) | simd_eq_mask32(buf + i, hi0)) & 0xFFFFFFFF
+            if m != 0 { return i + ctz64(m) }
+            i += 32
+        }
+        while i < blen {
+            b := ptr_read_u8(buf, i)
+            if b == lo0 or b == hi0 { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    limit := blen - plen
+    limit1 := limit + 1
+    mut i := start
+    plast_raw := ptr_read_u8(pat, plen - 1)
+
+    if not icase {
+        while i + 32 <= limit1 {
+            m1 := simd_eq_mask32(buf + i, p0_raw) & 0xFFFFFFFF
+            if m1 != 0 {
+                m2 := simd_eq_mask32(buf + i + plen - 1, plast_raw) & 0xFFFFFFFF
+                mut m := m1 & m2
+                while m != 0 {
+                    cand := i + ctz64(m)
+                    mut j := 1
+                    while j + 1 < plen and ptr_read_u8(buf, cand + j) == ptr_read_u8(pat, j) { j += 1 }
+                    if j + 1 >= plen { return cand }
+                    m = m & (m - 1)
+                }
+            }
+            i += 32
+        }
+        while i <= limit {
+            if ptr_read_u8(buf, i) == p0_raw and ptr_read_u8(buf, i + plen - 1) == plast_raw {
+                mut j := 1
+                while j + 1 < plen and ptr_read_u8(buf, i + j) == ptr_read_u8(pat, j) { j += 1 }
+                if j + 1 >= plen { return i }
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    // Case-insensitive AVX2 dual-case SIMD search!
+    p0_lo := _rxp_lower(p0_raw)
+    p0_hi := _rxp_upper(p0_raw)
+    p0_diff := p0_lo != p0_hi
+    pl_lo := _rxp_lower(plast_raw)
+    pl_hi := _rxp_upper(plast_raw)
+    pl_diff := pl_lo != pl_hi
+
+    while i + 32 <= limit1 {
+        m1 := (if p0_diff { simd_eq_mask32(buf + i, p0_lo) | simd_eq_mask32(buf + i, p0_hi) } else { simd_eq_mask32(buf + i, p0_lo) }) & 0xFFFFFFFF
+        if m1 != 0 {
+            m2 := (if pl_diff { simd_eq_mask32(buf + i + plen - 1, pl_lo) | simd_eq_mask32(buf + i + plen - 1, pl_hi) } else { simd_eq_mask32(buf + i + plen - 1, pl_lo) }) & 0xFFFFFFFF
+            mut m := m1 & m2
+            while m != 0 {
+                cand := i + ctz64(m)
+                mut j := 1
+                while j + 1 < plen and _rxp_lower(ptr_read_u8(buf, cand + j)) == _rxp_lower(ptr_read_u8(pat, j)) { j += 1 }
+                if j + 1 >= plen { return cand }
+                m = m & (m - 1)
+            }
+        }
+        i += 32
+    }
+    while i <= limit {
+        b0 := ptr_read_u8(buf, i)
+        if b0 == p0_lo or b0 == p0_hi {
+            bl := ptr_read_u8(buf, i + plen - 1)
+            if bl == pl_lo or bl == pl_hi {
+                mut j := 1
+                while j + 1 < plen and _rxp_lower(ptr_read_u8(buf, i + j)) == _rxp_lower(ptr_read_u8(pat, j)) { j += 1 }
+                if j + 1 >= plen { return i }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Verify exact needle match at `cand` in `buf[0..blen)` honoring `flags` (bit0=^, bit1=$) and `icase`.
+unsafe fn _rxp_verify_needle(buf: i64, blen: i64, search_start: i64, cand: i64, np: i64, nlen: i64, flags: i64, icase: bool) -> bool {
+    if cand < search_start or cand + nlen > blen { return false }
+    if (flags & 1) != 0 {
+        if cand > 0 and ptr_read_u8(buf, cand - 1) != 10 { return false }
+    }
+    if (flags & 2) != 0 {
+        ep := cand + nlen
+        if ep < blen {
+            eb := ptr_read_u8(buf, ep)
+            if eb != 10 {
+                if eb != 13 or (ep + 1 < blen and ptr_read_u8(buf, ep + 1) != 10) {
+                    return false
+                }
+            }
+        }
+    }
+    if not icase {
+        mut j := 0
+        while j < nlen {
+            if ptr_read_u8(buf, cand + j) != ptr_read_u8(np, j) { return false }
+            j += 1
+        }
+        return true
+    }
+    mut j := 0
+    while j < nlen {
+        if _rxp_lower(ptr_read_u8(buf, cand + j)) != _rxp_lower(ptr_read_u8(np, j)) { return false }
+        j += 1
+    }
+    return true
+}
+
+// Fast AVX2 search for anchored single literal (`^L`, `L$`, or `^L$`). Returns byte offset `cand` on matching line, or -1.
+unsafe fn rxp_find_anchored_avx2(buf: i64, blen: i64, start: i64, np: i64, nlen: i64, flags: i64, icase: bool) -> i64 {
+    if nlen <= 0 or start < 0 or start + nlen > blen { return -1 }
+    if (flags & 1) != 0 {
+        // Check `start` itself if it is at line start (`start == 0` or `buf[start - 1] == 10`)
+        if start == 0 or ptr_read_u8(buf, start - 1) == 10 {
+            if _rxp_verify_needle(buf, blen, start, start, np, nlen, flags, icase) {
+                return start
+            }
+        }
+        // Scan for '\n' followed immediately by `np[0]` (and `np[last]` if nlen >= 2)!
+        p0_raw := ptr_read_u8(np, 0)
+        p0_lo := _rxp_lower(p0_raw)
+        p0_hi := _rxp_upper(p0_raw)
+        p0_diff := icase and (p0_lo != p0_hi)
+        pl_raw := ptr_read_u8(np, nlen - 1)
+        pl_lo := _rxp_lower(pl_raw)
+        pl_hi := _rxp_upper(pl_raw)
+        pl_diff := icase and (pl_lo != pl_hi)
+
+        // '\n' can be at index `nl` where `cand = nl + 1` and `cand + nlen <= blen` -> `nl <= blen - 1 - nlen`
+        nl_limit := blen - 1 - nlen
+        mut i := start
+        while i + 32 <= nl_limit + 1 {
+            m_nl := simd_eq_mask32(buf + i, 10) & 0xFFFFFFFF
+            if m_nl != 0 {
+                m_f := (if p0_diff { simd_eq_mask32(buf + i + 1, p0_lo) | simd_eq_mask32(buf + i + 1, p0_hi) } else { simd_eq_mask32(buf + i + 1, if icase { p0_lo } else { p0_raw }) }) & 0xFFFFFFFF
+                mut m := m_nl & m_f
+                if m != 0 and nlen >= 2 {
+                    m_l := (if pl_diff { simd_eq_mask32(buf + i + nlen, pl_lo) | simd_eq_mask32(buf + i + nlen, pl_hi) } else { simd_eq_mask32(buf + i + nlen, if icase { pl_lo } else { pl_raw }) }) & 0xFFFFFFFF
+                    m = m & m_l
+                }
+                while m != 0 {
+                    cand := i + ctz64(m) + 1
+                    if _rxp_verify_needle(buf, blen, start, cand, np, nlen, flags, icase) {
+                        return cand
+                    }
+                    m = m & (m - 1)
+                }
+            }
+            i += 32
+        }
+        while i <= nl_limit {
+            if ptr_read_u8(buf, i) == 10 {
+                cand := i + 1
+                if _rxp_verify_needle(buf, blen, start, cand, np, nlen, flags, icase) {
+                    return cand
+                }
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    // End-anchored only (`L$`): find literal via AVX2 and verify end-of-line anchor!
+    mut pos := start
+    while pos + nlen <= blen {
+        hit := rxp_find_substr_avx2(buf, blen, pos, np, nlen, icase)
+        if hit < 0 { return -1 }
+        ep := hit + nlen
+        if ep == blen or ptr_read_u8(buf, ep) == 10 or (ptr_read_u8(buf, ep) == 13 and (ep + 1 == blen or ptr_read_u8(buf, ep + 1) == 10)) {
+            return hit
+        }
+        pos = hit + 1
+    }
+    return -1
+}
+
+// Read-only raw-pointer view of RxPlan (zero Perceus-managed fields -> 100% thread-safe across OS workers!)
+struct RxPlanView {
+    mode: i64
+    ignore_case: bool
+    need_verify: bool
+    all_start_anchored: bool
+    n_count: i64
+    n_buf: i64
+    n_meta: i64
+    u_count: i64
+    u_bytes: i64
+    b_head: i64
+    b_nodes: i64
+    bm0: i64
+    bm1: i64
+    bm2: i64
+    bm3: i64
+    rx_code_p: i64
+    rx_clen: i64
+    rx_has_sa: bool
+    rx_ci: bool
+}
+
+fn rxp_view(plan: RxPlan) -> RxPlanView {
+    clen := ibuf_len(plan.rx.code)
+    cp := if clen > 0 { (plan.rx.code as i64) + 16 } else { 0 }
+    return RxPlanView(
+        mode = plan.mode,
+        ignore_case = plan.ignore_case,
+        need_verify = plan.need_verify,
+        all_start_anchored = plan.all_start_anchored,
+        n_count = plan.n_count,
+        n_buf = plan.n_buf,
+        n_meta = plan.n_meta,
+        u_count = plan.u_count,
+        u_bytes = plan.u_bytes,
+        b_head = plan.b_head,
+        b_nodes = plan.b_nodes,
+        bm0 = plan.bm0,
+        bm1 = plan.bm1,
+        bm2 = plan.bm2,
+        bm3 = plan.bm3,
+        rx_code_p = cp,
+        rx_clen = clen,
+        rx_has_sa = plan.rx.has_start_anchor,
+        rx_ci = plan.rx.ignore_case
+    )
+}
+
+// Fast AVX2 multi-literal search across `plan` starting at `start`. Returns a byte offset on the FIRST matching line, or -1.
+unsafe fn rxp_find_multi_avx2(plan: RxPlanView, buf: i64, blen: i64, start: i64) -> i64 {
+    if start < 0 or start >= blen or plan.n_count <= 0 { return -1 }
+    icase := plan.ignore_case
+    nbuf := plan.n_buf
+    nmeta := plan.n_meta
+    bhead := plan.b_head
+    bnodes := plan.b_nodes
+
+    // Submode A: ALL needles are start-anchored (`^lit_0 | ^lit_1 | ...`) -> ONLY check line starts!
+    if plan.all_start_anchored {
+        // Check `start` itself if at line start
+        if start == 0 or ptr_read_u8(buf, start - 1) == 10 {
+            b0 := ptr_read_u8(buf, start)
+            mut nd := ptr_read_i64(bhead, b0)
+            while nd >= 0 {
+                ni := ptr_read_i64(bnodes, nd * 2)
+                off := ptr_read_i64(nmeta, ni * 5)
+                nlen := ptr_read_i64(nmeta, ni * 5 + 1)
+                fl := ptr_read_i64(nmeta, ni * 5 + 2)
+                if _rxp_verify_needle(buf, blen, start, start, nbuf + off, nlen, fl, icase) {
+                    return start
+                }
+                nd = ptr_read_i64(bnodes, nd * 2 + 1)
+            }
+        }
+
+        uc := plan.u_count
+        ub := plan.u_bytes
+        mut i := start
+        nl_limit := blen - 2 // need at least 1 char after '\n'
+        if uc > 0 and uc <= 8 {
+            b0 := ptr_read_i64(ub, 0)
+            b1 := if uc > 1 { ptr_read_i64(ub, 1) } else { b0 }
+            b2 := if uc > 2 { ptr_read_i64(ub, 2) } else { b0 }
+            b3 := if uc > 3 { ptr_read_i64(ub, 3) } else { b0 }
+            b4 := if uc > 4 { ptr_read_i64(ub, 4) } else { b0 }
+            b5 := if uc > 5 { ptr_read_i64(ub, 5) } else { b0 }
+            b6 := if uc > 6 { ptr_read_i64(ub, 6) } else { b0 }
+            b7 := if uc > 7 { ptr_read_i64(ub, 7) } else { b0 }
+            while i + 32 <= nl_limit + 1 {
+                m_nl := simd_eq_mask32(buf + i, 10) & 0xFFFFFFFF
+                if m_nl != 0 {
+                    p1 := buf + i + 1
+                    mut mf := simd_eq_mask32(p1, b0)
+                    if uc > 1 { mf = mf | simd_eq_mask32(p1, b1) }
+                    if uc > 2 { mf = mf | simd_eq_mask32(p1, b2) }
+                    if uc > 3 { mf = mf | simd_eq_mask32(p1, b3) }
+                    if uc > 4 { mf = mf | simd_eq_mask32(p1, b4) }
+                    if uc > 5 { mf = mf | simd_eq_mask32(p1, b5) }
+                    if uc > 6 { mf = mf | simd_eq_mask32(p1, b6) }
+                    if uc > 7 { mf = mf | simd_eq_mask32(p1, b7) }
+                    mut m := m_nl & (mf & 0xFFFFFFFF)
+                    while m != 0 {
+                        cand := i + ctz64(m) + 1
+                        ch := ptr_read_u8(buf, cand)
+                        mut nd := ptr_read_i64(bhead, ch)
+                        while nd >= 0 {
+                            ni := ptr_read_i64(bnodes, nd * 2)
+                            off := ptr_read_i64(nmeta, ni * 5)
+                            nlen := ptr_read_i64(nmeta, ni * 5 + 1)
+                            fl := ptr_read_i64(nmeta, ni * 5 + 2)
+                            if _rxp_verify_needle(buf, blen, start, cand, nbuf + off, nlen, fl, icase) {
+                                return cand
+                            }
+                            nd = ptr_read_i64(bnodes, nd * 2 + 1)
+                        }
+                        m = m & (m - 1)
+                    }
+                }
+                i += 32
+            }
+        } else {
+            // >8 unique start bytes: AVX2 scan for '\n', check 256-bit bitmap on byte after '\n'
+            while i + 32 <= nl_limit + 1 {
+                mut m := simd_eq_mask32(buf + i, 10) & 0xFFFFFFFF
+                while m != 0 {
+                    cand := i + ctz64(m) + 1
+                    ch := ptr_read_u8(buf, cand)
+                    if _rxp_bm_has(plan.bm0, plan.bm1, plan.bm2, plan.bm3, ch) {
+                        mut nd := ptr_read_i64(bhead, ch)
+                        while nd >= 0 {
+                            ni := ptr_read_i64(bnodes, nd * 2)
+                            off := ptr_read_i64(nmeta, ni * 5)
+                            nlen := ptr_read_i64(nmeta, ni * 5 + 1)
+                            fl := ptr_read_i64(nmeta, ni * 5 + 2)
+                            if _rxp_verify_needle(buf, blen, start, cand, nbuf + off, nlen, fl, icase) {
+                                return cand
+                            }
+                            nd = ptr_read_i64(bnodes, nd * 2 + 1)
+                        }
+                    }
+                    m = m & (m - 1)
+                }
+                i += 32
+            }
+        }
+        while i <= nl_limit {
+            if ptr_read_u8(buf, i) == 10 {
+                cand := i + 1
+                ch := ptr_read_u8(buf, cand)
+                mut nd := ptr_read_i64(bhead, ch)
+                while nd >= 0 {
+                    ni := ptr_read_i64(bnodes, nd * 2)
+                    off := ptr_read_i64(nmeta, ni * 5)
+                    nlen := ptr_read_i64(nmeta, ni * 5 + 1)
+                    fl := ptr_read_i64(nmeta, ni * 5 + 2)
+                    if _rxp_verify_needle(buf, blen, start, cand, nbuf + off, nlen, fl, icase) {
+                        return cand
+                    }
+                    nd = ptr_read_i64(bnodes, nd * 2 + 1)
+                }
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    // Submode B: General multi-literal using rare-byte AVX2 set-cover (`u_count <= 8` -> 1..8 vpcmpeqb per 32B!)
+    uc := plan.u_count
+    ub := plan.u_bytes
+    mut i := start
+    if uc > 0 and uc <= 8 {
+        b0 := ptr_read_i64(ub, 0)
+        b1 := if uc > 1 { ptr_read_i64(ub, 1) } else { b0 }
+        b2 := if uc > 2 { ptr_read_i64(ub, 2) } else { b0 }
+        b3 := if uc > 3 { ptr_read_i64(ub, 3) } else { b0 }
+        b4 := if uc > 4 { ptr_read_i64(ub, 4) } else { b0 }
+        b5 := if uc > 5 { ptr_read_i64(ub, 5) } else { b0 }
+        b6 := if uc > 6 { ptr_read_i64(ub, 6) } else { b0 }
+        b7 := if uc > 7 { ptr_read_i64(ub, 7) } else { b0 }
+        while i + 32 <= blen {
+            p := buf + i
+            mut m := simd_eq_mask32(p, b0)
+            if uc > 1 { m = m | simd_eq_mask32(p, b1) }
+            if uc > 2 { m = m | simd_eq_mask32(p, b2) }
+            if uc > 3 { m = m | simd_eq_mask32(p, b3) }
+            if uc > 4 { m = m | simd_eq_mask32(p, b4) }
+            if uc > 5 { m = m | simd_eq_mask32(p, b5) }
+            if uc > 6 { m = m | simd_eq_mask32(p, b6) }
+            if uc > 7 { m = m | simd_eq_mask32(p, b7) }
+            m = m & 0xFFFFFFFF
+            while m != 0 {
+                pos := i + ctz64(m)
+                ch := ptr_read_u8(buf, pos)
+                mut nd := ptr_read_i64(bhead, ch)
+                while nd >= 0 {
+                    ni := ptr_read_i64(bnodes, nd * 2)
+                    off := ptr_read_i64(nmeta, ni * 5)
+                    nlen := ptr_read_i64(nmeta, ni * 5 + 1)
+                    fl := ptr_read_i64(nmeta, ni * 5 + 2)
+                    roff := ptr_read_i64(nmeta, ni * 5 + 3)
+                    cand := pos - roff
+                    if _rxp_verify_needle(buf, blen, start, cand, nbuf + off, nlen, fl, icase) {
+                        return pos
+                    }
+                    nd = ptr_read_i64(bnodes, nd * 2 + 1)
+                }
+                m = m & (m - 1)
+            }
+            i += 32
+        }
+    }
+
+    // Scalar tail & >8 unique bytes bitmap scan
+    w0 := plan.bm0; w1 := plan.bm1; w2 := plan.bm2; w3 := plan.bm3
+    while i < blen {
+        ch := ptr_read_u8(buf, i)
+        if _rxp_bm_has(w0, w1, w2, w3, ch) {
+            mut nd := ptr_read_i64(bhead, ch)
+            while nd >= 0 {
+                ni := ptr_read_i64(bnodes, nd * 2)
+                off := ptr_read_i64(nmeta, ni * 5)
+                nlen := ptr_read_i64(nmeta, ni * 5 + 1)
+                fl := ptr_read_i64(nmeta, ni * 5 + 2)
+                roff := ptr_read_i64(nmeta, ni * 5 + 3)
+                cand := i - roff
+                if _rxp_verify_needle(buf, blen, start, cand, nbuf + off, nlen, fl, icase) {
+                    return i
+                }
+                nd = ptr_read_i64(bnodes, nd * 2 + 1)
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Unified prefilter/literal finder for modes 1..4: returns byte offset inside first matching candidate line, or -1.
+unsafe fn rxp_find_candidate_v(plan: RxPlanView, buf: i64, blen: i64, start: i64) -> i64 {
+    if plan.n_count <= 0 or start < 0 or start >= blen { return -1 }
+    if plan.n_count == 1 {
+        off := ptr_read_i64(plan.n_meta, 0)
+        nlen := ptr_read_i64(plan.n_meta, 1)
+        fl := ptr_read_i64(plan.n_meta, 2)
+        if fl == 0 {
+            return rxp_find_substr_avx2(buf, blen, start, plan.n_buf + off, nlen, plan.ignore_case)
+        }
+        return rxp_find_anchored_avx2(buf, blen, start, plan.n_buf + off, nlen, fl, plan.ignore_case)
+    }
+    return rxp_find_multi_avx2(plan, buf, blen, start)
+}
+
+unsafe fn rxp_find_candidate(plan: RxPlan, buf: i64, blen: i64, start: i64) -> i64 {
+    return rxp_find_candidate_v(rxp_view(plan), buf, blen, start)
+}
+
+// --- Zero-Allocation Raw-Pointer Regex Bytecode VM (100% compatible with std::regex opcodes!) ---
+
+@no_alloc
+unsafe fn _rxp_at_wb_raw(text_p: i64, tlen: i64, tp: i64) -> bool {
+    left_w := tp > 0 and rx_is_word(ptr_read_u8(text_p, tp - 1))
+    right_w := tp < tlen and rx_is_word(ptr_read_u8(text_p, tp))
+    return left_w != right_w
+}
+
+unsafe fn _rxp_exec_group_raw(code_p: i64, clen: i64, body_pc: i64, after_pc: i64, min_r: i64, max_r: i64, reps: i64, text_p: i64, tlen: i64, tp: i64, fuel_p: i64, depth: i64, ci: bool) -> i64 {
+    if depth > 128 { return -2 }
+    rem := ptr_read_i64(fuel_p, 0)
+    if rem < 1 { ptr_write_i64(fuel_p, 0, 0); return -2 }
+    ptr_write_i64(fuel_p, 0, rem - 1)
+    if max_r < 0 or reps < max_r {
+        g_len := _rxp_exec_vm_raw(code_p, clen, body_pc, text_p, tlen, tp, fuel_p, depth + 1, ci)
+        if g_len == -2 { return -2 }
+        if g_len > 0 or (g_len == 0 and reps < min_r) {
+            r_more := _rxp_exec_group_raw(code_p, clen, body_pc, after_pc, min_r, max_r, reps + 1, text_p, tlen, tp + g_len, fuel_p, depth + 1, ci)
+            if r_more == -2 { return -2 }
+            if r_more >= 0 { return g_len + r_more }
+        }
+    }
+    if reps >= min_r {
+        return _rxp_exec_vm_raw(code_p, clen, after_pc, text_p, tlen, tp, fuel_p, depth + 1, ci)
+    }
+    return -1
+}
+
+unsafe fn _rxp_exec_vm_raw(code_p: i64, clen: i64, start_pc: i64, text_p: i64, tlen: i64, text_start: i64, fuel_p: i64, depth: i64, ci: bool) -> i64 {
+    if depth > 128 { return -2 }
+    if text_start < 0 or text_start > tlen { return -1 }
+    mut pc := start_pc
+    mut tp := text_start
+    mut rem := ptr_read_i64(fuel_p, 0)
+
+    while pc >= 0 and pc < clen {
+        if rem < 1 { ptr_write_i64(fuel_p, 0, 0); return -2 }
+        rem -= 1
+        op := ptr_read_i64(code_p, pc)
+
+        if op == 255 or op == 254 {
+            ptr_write_i64(fuel_p, 0, rem)
+            return tp - text_start
+        } else if op == 1 {
+            if not ci {
+                while pc + 1 < clen and ptr_read_i64(code_p, pc) == 1 {
+                    if tp >= tlen or ptr_read_u8(text_p, tp) != ptr_read_i64(code_p, pc + 1) {
+                        ptr_write_i64(fuel_p, 0, rem)
+                        return -1
+                    }
+                    tp += 1
+                    pc += 2
+                    if rem < 1 { ptr_write_i64(fuel_p, 0, 0); return -2 }
+                    rem -= 1
+                }
+            } else {
+                while pc + 1 < clen and ptr_read_i64(code_p, pc) == 1 {
+                    if tp >= tlen or _rxp_lower(ptr_read_u8(text_p, tp)) != _rxp_lower(ptr_read_i64(code_p, pc + 1)) {
+                        ptr_write_i64(fuel_p, 0, rem)
+                        return -1
+                    }
+                    tp += 1
+                    pc += 2
+                    if rem < 1 { ptr_write_i64(fuel_p, 0, 0); return -2 }
+                    rem -= 1
+                }
+            }
+        } else if op == 60 {
+            min_r := ptr_read_i64(code_p, pc + 1)
+            max_r := ptr_read_i64(code_p, pc + 2)
+            item_cost := ptr_read_i64(code_p, pc + 3)
+            w0 := ptr_read_i64(code_p, pc + 4)
+            w1 := ptr_read_i64(code_p, pc + 5)
+            w2 := ptr_read_i64(code_p, pc + 6)
+            w3 := ptr_read_i64(code_p, pc + 7)
+            next_pc := pc + 8
+            if min_r == 1 and max_r == 1 {
+                if rem < item_cost { ptr_write_i64(fuel_p, 0, 0); return -2 }
+                rem -= item_cost
+                if tp >= tlen or not _rxp_bm_has(w0, w1, w2, w3, ptr_read_u8(text_p, tp)) {
+                    ptr_write_i64(fuel_p, 0, rem)
+                    return -1
+                }
+                tp += 1
+                pc = next_pc
+            } else {
+                mut max_cap := tlen - tp
+                if max_r >= 0 and max_r < max_cap { max_cap = max_r }
+                mut count := 0
+                while count < max_cap {
+                    if rem < item_cost { ptr_write_i64(fuel_p, 0, 0); return -2 }
+                    rem -= item_cost
+                    if not _rxp_bm_has(w0, w1, w2, w3, ptr_read_u8(text_p, tp + count)) { break }
+                    count += 1
+                }
+                if count < min_r { ptr_write_i64(fuel_p, 0, rem); return -1 }
+                ptr_write_i64(fuel_p, 0, rem)
+                mut try_cnt := count
+                while try_cnt >= min_r {
+                    sub_res := _rxp_exec_vm_raw(code_p, clen, next_pc, text_p, tlen, tp + try_cnt, fuel_p, depth + 1, ci)
+                    if sub_res == -2 { return -2 }
+                    if sub_res >= 0 { return (tp - text_start) + try_cnt + sub_res }
+                    try_cnt -= 1
+                }
+                return -1
+            }
+        } else if op == 40 {
+            cls_op := ptr_read_i64(code_p, pc + 1)
+            min_r := ptr_read_i64(code_p, pc + 2)
+            max_r := ptr_read_i64(code_p, pc + 3)
+            mut max_cap := tlen - tp
+            if max_r >= 0 and max_r < max_cap { max_cap = max_r }
+            mut count := 0
+            if cls_op == 3 {
+                while count < max_cap {
+                    b := ptr_read_u8(text_p, tp + count)
+                    if b < 48 or b > 57 { break }
+                    if rem < 1 { ptr_write_i64(fuel_p, 0, 0); return -2 }
+                    rem -= 1
+                    count += 1
+                }
+            } else {
+                while count < max_cap and rx_match_class(cls_op, ptr_read_u8(text_p, tp + count)) {
+                    if rem < 1 { ptr_write_i64(fuel_p, 0, 0); return -2 }
+                    rem -= 1
+                    count += 1
+                }
+            }
+            if count < min_r { ptr_write_i64(fuel_p, 0, rem); return -1 }
+            ptr_write_i64(fuel_p, 0, rem)
+            mut try_cnt := count
+            while try_cnt >= min_r {
+                sub_res := _rxp_exec_vm_raw(code_p, clen, pc + 4, text_p, tlen, tp + try_cnt, fuel_p, depth + 1, ci)
+                if sub_res == -2 { return -2 }
+                if sub_res >= 0 { return (tp - text_start) + try_cnt + sub_res }
+                try_cnt -= 1
+            }
+            return -1
+        } else if op >= 3 and op <= 8 {
+            if tp >= tlen or not rx_match_class(op, ptr_read_u8(text_p, tp)) {
+                ptr_write_i64(fuel_p, 0, rem)
+                return -1
+            }
+            tp += 1
+            pc += 1
+        } else if op == 2 {
+            if tp >= tlen { ptr_write_i64(fuel_p, 0, rem); return -1 }
+            ch := ptr_read_u8(text_p, tp)
+            if ch == 10 or ch == 13 { ptr_write_i64(fuel_p, 0, rem); return -1 }
+            tp += 1
+            pc += 1
+        } else if op == 20 {
+            min_r := ptr_read_i64(code_p, pc + 1)
+            max_r := ptr_read_i64(code_p, pc + 2)
+            mut max_cap := tlen - tp
+            if max_r >= 0 and max_r < max_cap { max_cap = max_r }
+            mut count := 0
+            while count < max_cap {
+                if rem < 1 { ptr_write_i64(fuel_p, 0, 0); return -2 }
+                rem -= 1
+                ch := ptr_read_u8(text_p, tp + count)
+                if ch == 10 or ch == 13 { break }
+                count += 1
+            }
+            if count < min_r { ptr_write_i64(fuel_p, 0, rem); return -1 }
+            ptr_write_i64(fuel_p, 0, rem)
+            mut try_cnt := count
+            while try_cnt >= min_r {
+                sub_res := _rxp_exec_vm_raw(code_p, clen, pc + 3, text_p, tlen, tp + try_cnt, fuel_p, depth + 1, ci)
+                if sub_res == -2 { return -2 }
+                if sub_res >= 0 { return (tp - text_start) + try_cnt + sub_res }
+                try_cnt -= 1
+            }
+            return -1
+        } else if op == 30 {
+            expected := ptr_read_i64(code_p, pc + 1)
+            exp_low := _rxp_lower(expected)
+            min_r := ptr_read_i64(code_p, pc + 2)
+            max_r := ptr_read_i64(code_p, pc + 3)
+            mut max_cap := tlen - tp
+            if max_r >= 0 and max_r < max_cap { max_cap = max_r }
+            mut count := 0
+            while count < max_cap {
+                actual := ptr_read_u8(text_p, tp + count)
+                ok_c := if ci { _rxp_lower(actual) == exp_low } else { actual == expected }
+                if not ok_c { break }
+                if rem < 1 { ptr_write_i64(fuel_p, 0, 0); return -2 }
+                rem -= 1
+                count += 1
+            }
+            if count < min_r { ptr_write_i64(fuel_p, 0, rem); return -1 }
+            ptr_write_i64(fuel_p, 0, rem)
+            mut try_cnt := count
+            while try_cnt >= min_r {
+                sub_res := _rxp_exec_vm_raw(code_p, clen, pc + 4, text_p, tlen, tp + try_cnt, fuel_p, depth + 1, ci)
+                if sub_res == -2 { return -2 }
+                if sub_res >= 0 { return (tp - text_start) + try_cnt + sub_res }
+                try_cnt -= 1
+            }
+            return -1
+        } else if op == 71 {
+            pc = ptr_read_i64(code_p, pc + 1)
+        } else if op == 70 {
+            alt_pc := ptr_read_i64(code_p, pc + 1)
+            ptr_write_i64(fuel_p, 0, rem)
+            r1 := _rxp_exec_vm_raw(code_p, clen, pc + 2, text_p, tlen, tp, fuel_p, depth + 1, ci)
+            if r1 == -2 { return -2 }
+            if r1 >= 0 { return (tp - text_start) + r1 }
+            rem = ptr_read_i64(fuel_p, 0)
+            pc = alt_pc
+        } else if op == 80 {
+            after_pc := ptr_read_i64(code_p, pc + 1)
+            min_r := ptr_read_i64(code_p, pc + 2)
+            max_r := ptr_read_i64(code_p, pc + 3)
+            ptr_write_i64(fuel_p, 0, rem)
+            rg := _rxp_exec_group_raw(code_p, clen, pc + 4, after_pc, min_r, max_r, 0, text_p, tlen, tp, fuel_p, depth + 1, ci)
+            if rg == -2 { return -2 }
+            if rg >= 0 { return (tp - text_start) + rg }
+            return -1
+        } else if op == 11 {
+            if tp != 0 { ptr_write_i64(fuel_p, 0, rem); return -1 }
+            pc += 1
+        } else if op == 12 {
+            if tp != tlen { ptr_write_i64(fuel_p, 0, rem); return -1 }
+            pc += 1
+        } else if op == 13 {
+            if not _rxp_at_wb_raw(text_p, tlen, tp) { ptr_write_i64(fuel_p, 0, rem); return -1 }
+            pc += 1
+        } else if op == 14 {
+            if _rxp_at_wb_raw(text_p, tlen, tp) { ptr_write_i64(fuel_p, 0, rem); return -1 }
+            pc += 1
+        } else {
+            ptr_write_i64(fuel_p, 0, rem)
+            return -1
+        }
+    }
+    ptr_write_i64(fuel_p, 0, rem)
+    return tp - text_start
+}
+
+// Zero-alloc raw-line regex match check directly against raw bytecode `(code_p, clen)` and `(text_p, tlen)` using reusable `fuel_p`.
+unsafe fn rxp_match_line_raw_ptr(code_p: i64, clen: i64, has_sa: bool, ci: bool, text_p: i64, tlen: i64, fuel_p: i64) -> bool {
+    mut budget := tlen * 8
+    if budget < 40000 { budget = 40000 }
+    if budget > 2500000 { budget = 2500000 }
+    ptr_write_i64(fuel_p, 0, budget)
+
+    if has_sa {
+        // Fast 1-byte rejection when start-anchored pattern begins with literal/charset/class
+        if clen >= 2 and ptr_read_i64(code_p, 0) == 11 {
+            op1 := ptr_read_i64(code_p, 1)
+            if op1 == 1 and clen >= 3 {
+                if tlen <= 0 { return false }
+                b := ptr_read_u8(text_p, 0)
+                c := ptr_read_i64(code_p, 2)
+                if if ci { _rxp_lower(b) != _rxp_lower(c) } else { b != c } { return false }
+            } else if op1 == 60 and clen >= 9 and ptr_read_i64(code_p, 2) >= 1 {
+                if tlen <= 0 { return false }
+                if not _rxp_bm_has(ptr_read_i64(code_p, 5), ptr_read_i64(code_p, 6), ptr_read_i64(code_p, 7), ptr_read_i64(code_p, 8), ptr_read_u8(text_p, 0)) { return false }
+            } else if op1 >= 3 and op1 <= 8 {
+                if tlen <= 0 or not rx_match_class(op1, ptr_read_u8(text_p, 0)) { return false }
+            } else if op1 == 40 and clen >= 5 and ptr_read_i64(code_p, 3) >= 1 {
+                if tlen <= 0 or not rx_match_class(ptr_read_i64(code_p, 2), ptr_read_u8(text_p, 0)) { return false }
+            }
+        }
+        return _rxp_exec_vm_raw(code_p, clen, 0, text_p, tlen, 0, fuel_p, 0, ci) >= 0
+    }
+
+    op0 := if clen > 0 { ptr_read_i64(code_p, 0) } else { 255 }
+
+    // Prefilter 1: literal first byte (`OP_CHAR` or `OP_REP_CHAR` with `min_r >= 1`) — AVX2 accelerated!
+    if op0 == 1 or (op0 == 30 and ptr_read_i64(code_p, 2) >= 1) {
+        c0 := ptr_read_i64(code_p, 1)
+        c0_lo := _rxp_lower(c0)
+        c0_hi := _rxp_upper(c0)
+        c0_diff := ci and (c0_lo != c0_hi)
+        mut i := 0
+        while i < tlen {
+            if ptr_read_i64(fuel_p, 0) <= 0 { return false }
+            mut next_i := -1
+            if not c0_diff {
+                next_i = rxp_find_byte_avx2(text_p, tlen, i, if ci { c0_lo } else { c0 })
+            } else {
+                mut k := i
+                while k + 32 <= tlen {
+                    m := (simd_eq_mask32(text_p + k, c0_lo) | simd_eq_mask32(text_p + k, c0_hi)) & 0xFFFFFFFF
+                    if m != 0 { next_i = k + ctz64(m); break }
+                    k += 32
+                }
+                if next_i < 0 {
+                    while k < tlen {
+                        b := ptr_read_u8(text_p, k)
+                        if b == c0_lo or b == c0_hi { next_i = k; break }
+                        k += 1
+                    }
+                }
+            }
+            if next_i < 0 { return false }
+            rem := ptr_read_i64(fuel_p, 0) - (next_i - i)
+            if rem <= 0 { return false }
+            ptr_write_i64(fuel_p, 0, rem)
+            i = next_i
+            ml := _rxp_exec_vm_raw(code_p, clen, 0, text_p, tlen, i, fuel_p, 0, ci)
+            if ml == -2 { return false }
+            if ml >= 0 { return true }
+            i += 1
+        }
+        return false
+    }
+
+    // Prefilter 2: starts with `OP_CHARSET` (`min_r >= 1`)
+    if op0 == 60 and ptr_read_i64(code_p, 1) >= 1 {
+        w0 := ptr_read_i64(code_p, 4)
+        w1 := ptr_read_i64(code_p, 5)
+        w2 := ptr_read_i64(code_p, 6)
+        w3 := ptr_read_i64(code_p, 7)
+        mut i := 0
+        while i < tlen {
+            rem := ptr_read_i64(fuel_p, 0)
+            if rem <= 0 { return false }
+            mut lim := tlen
+            if i + rem < lim { lim = i + rem }
+            prev_i := i
+            while i < lim and not _rxp_bm_has(w0, w1, w2, w3, ptr_read_u8(text_p, i)) { i += 1 }
+            if i >= lim { return false }
+            if i > prev_i { ptr_write_i64(fuel_p, 0, rem - (i - prev_i)) }
+            ml := _rxp_exec_vm_raw(code_p, clen, 0, text_p, tlen, i, fuel_p, 0, ci)
+            if ml == -2 { return false }
+            if ml >= 0 { return true }
+            i += 1
+        }
+        return false
+    }
+
+    // Prefilter 3: starts with `OP_CLASS` (`\d..\S`) or `OP_REP_CLASS` with `min_r >= 1`
+    if (op0 >= 3 and op0 <= 8) or (op0 == 40 and ptr_read_i64(code_p, 2) >= 1) {
+        cls := if op0 == 40 { ptr_read_i64(code_p, 1) } else { op0 }
+        mut i := 0
+        while i < tlen {
+            rem := ptr_read_i64(fuel_p, 0)
+            if rem <= 0 { return false }
+            mut lim := tlen
+            if i + rem < lim { lim = i + rem }
+            prev_i := i
+            if cls == 3 {
+                while i < lim {
+                    b := ptr_read_u8(text_p, i)
+                    if b >= 48 and b <= 57 { break }
+                    i += 1
+                }
+            } else {
+                while i < lim and not rx_match_class(cls, ptr_read_u8(text_p, i)) { i += 1 }
+            }
+            if i >= lim { return false }
+            if i > prev_i { ptr_write_i64(fuel_p, 0, rem - (i - prev_i)) }
+            ml := _rxp_exec_vm_raw(code_p, clen, 0, text_p, tlen, i, fuel_p, 0, ci)
+            if ml == -2 { return false }
+            if ml >= 0 { return true }
+            i += 1
+        }
+        return false
+    }
+
+    // General fallback (anchors, alternations, zero-min quantifiers, groups, `.`)
+    mut i := 0
+    while i <= tlen {
+        ml := _rxp_exec_vm_raw(code_p, clen, 0, text_p, tlen, i, fuel_p, 0, ci)
+        if ml == -2 { return false }
+        if ml >= 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+// --- Pattern Normalization, Literal Alternation Parser & Conservative Required-Literal Extractor ---
+
+fn _rxp_decode_esc(esc: i64) -> i64 {
+    if esc == 110 { return 10 }
+    if esc == 114 { return 13 }
+    if esc == 116 { return 9 }
+    if esc == 102 { return 12 }
+    if esc == 118 { return 11 }
+    return esc
+}
+
+fn _rxp_is_class_or_bound_esc(esc: i64) -> bool {
+    return esc == 100 or esc == 68 or esc == 119 or esc == 87 or esc == 115 or esc == 83 or esc == 98 or esc == 66
+}
+
+// Parse regex quantifier at `pos..limit` matching std::regex rules -> `(qlen, min_r, max_r)`.
+fn _rxp_parse_quant(pat: str, pos: i64, limit: i64) -> (i64, i64, i64) {
+    if pos >= limit { return (0, 1, 1) }
+    qb := str_byte(pat, pos)
+    if qb == 42 { return (1, 0, -1) }
+    if qb == 43 { return (1, 1, -1) }
+    if qb == 63 { return (1, 0, 1) }
+    if qb == 123 {
+        mut p := pos + 1
+        mut m_val := 0
+        mut m_dig := 0
+        while p < limit and str_byte(pat, p) >= 48 and str_byte(pat, p) <= 57 {
+            if m_val < 10000 { m_val = m_val * 10 + (str_byte(pat, p) - 48) }
+            m_dig += 1
+            p += 1
+        }
+        if m_dig == 0 or p >= limit { return (0, 1, 1) }
+        if str_byte(pat, p) == 125 {
+            return (p + 1 - pos, m_val, m_val)
+        }
+        if str_byte(pat, p) == 44 {
+            p += 1
+            if p < limit and str_byte(pat, p) == 125 {
+                return (p + 1 - pos, m_val, -1)
+            }
+            mut n_val := 0
+            mut n_dig := 0
+            while p < limit and str_byte(pat, p) >= 48 and str_byte(pat, p) <= 57 {
+                if n_val < 10000 { n_val = n_val * 10 + (str_byte(pat, p) - 48) }
+                n_dig += 1
+                p += 1
+            }
+            if n_dig > 0 and p < limit and str_byte(pat, p) == 125 {
+                if n_val < m_val { return (-1, 0, 0) }
+                return (p + 1 - pos, m_val, n_val)
+            }
+        }
+    }
+    return (0, 1, 1)
+}
+
+// Normalize lazy quantifiers (`*?`, `+?`, `??`, `{m,n}?`) to greedy (100% identical for boolean line existence!).
+fn _rxp_normalize_lazy(pat: str) -> str {
+    n := str_len(pat)
+    if str_find_byte(pat, 63, 0) < 0 { return pat }
+    mut db := db_new(n + 8)
+    mut i := 0
+    mut in_br := false
+    mut prev_is_atom := false
+    mut prev_is_quant := false
+    while i < n {
+        b := str_byte(pat, i)
+        if b == 92 and i + 1 < n {
+            db_push_byte(mut db, b)
+            db_push_byte(mut db, str_byte(pat, i + 1))
+            if not in_br { prev_is_atom = true; prev_is_quant = false }
+            i += 2
+            continue
+        }
+        if in_br {
+            db_push_byte(mut db, b)
+            if b == 93 { in_br = false; prev_is_atom = true; prev_is_quant = false }
+            i += 1
+            continue
+        }
+        if b == 91 {
+            in_br = true
+            db_push_byte(mut db, b)
+            i += 1
+            if i < n and str_byte(pat, i) == 94 { db_push_byte(mut db, 94); i += 1 }
+            if i < n and str_byte(pat, i) == 93 { db_push_byte(mut db, 93); i += 1 }
+            prev_is_atom = false; prev_is_quant = false
+            continue
+        }
+        if b == 63 and prev_is_quant {
+            // Strip single lazy '?' modifier; do NOT strip a second '?' (preserves syntax errors like `a*??`)
+            prev_is_quant = false
+            prev_is_atom = false
+            i += 1
+            continue
+        }
+        if prev_is_atom and (b == 42 or b == 43 or b == 63) {
+            db_push_byte(mut db, b)
+            prev_is_atom = false
+            prev_is_quant = true
+            i += 1
+            continue
+        }
+        if prev_is_atom and b == 123 {
+            (ql, _, _) := _rxp_parse_quant(pat, i, n)
+            if ql > 0 {
+                mut k := 0
+                while k < ql { db_push_byte(mut db, str_byte(pat, i + k)); k += 1 }
+                prev_is_atom = false
+                prev_is_quant = true
+                i += ql
+                continue
+            }
+        }
+        db_push_byte(mut db, b)
+        if b == 40 or b == 124 or b == 94 or b == 36 {
+            prev_is_atom = false
+            prev_is_quant = false
+        } else {
+            prev_is_atom = true
+            prev_is_quant = false
+        }
+        i += 1
+    }
+    return db_take_str(move db)
+}
+
+fn _rxp_find_close_paren(pat: str, start: i64, limit: i64) -> i64 {
+    mut p := start
+    mut depth := 1
+    mut in_br := false
+    while p < limit {
+        b := str_byte(pat, p)
+        if b == 92 and p + 1 < limit { p += 2; continue }
+        if in_br {
+            if b == 93 { in_br = false }
+            p += 1
+            continue
+        }
+        if b == 91 {
+            in_br = true
+            p += 1
+            if p < limit and str_byte(pat, p) == 94 { p += 1 }
+            if p < limit and str_byte(pat, p) == 93 { p += 1 }
+            continue
+        }
+        if b == 40 { depth += 1 }
+        else if b == 41 {
+            depth -= 1
+            if depth == 0 { return p }
+        }
+        p += 1
+    }
+    return -1
+}
+
+fn _rxp_find_close_bracket(pat: str, start: i64, limit: i64) -> i64 {
+    mut p := start
+    if p < limit and str_byte(pat, p) == 94 { p += 1 }
+    if p < limit and str_byte(pat, p) == 93 { p += 1 }
+    while p < limit {
+        b := str_byte(pat, p)
+        if b == 92 and p + 1 < limit { p += 2 }
+        else if b == 93 { return p }
+        else { p += 1 }
+    }
+    return -1
+}
+
+// Split `[s, e)` by top-level `|` into `[s0, e0, s1, e1, ...]`, or empty IntBuf on syntax error.
+fn _rxp_split_alts(pat: str, s: i64, e: i64) -> IntBuf {
+    mut out := ibuf_new(16)
+    mut cap := 16
+    mut seg_s := s
+    mut i := s
+    mut pdepth := 0
+    mut in_br := false
+    while i < e {
+        b := str_byte(pat, i)
+        if b == 92 {
+            if i + 1 >= e { ibuf_truncate(out, 0); return out }
+            i += 2
+            continue
+        }
+        if in_br {
+            if b == 93 { in_br = false }
+            i += 1
+            continue
+        }
+        if b == 91 {
+            in_br = true
+            i += 1
+            if i < e and str_byte(pat, i) == 94 { i += 1 }
+            if i < e and str_byte(pat, i) == 93 { i += 1 }
+            continue
+        }
+        if b == 40 { pdepth += 1; i += 1; continue }
+        if b == 41 {
+            if pdepth <= 0 { ibuf_truncate(out, 0); return out }
+            pdepth -= 1; i += 1; continue
+        }
+        if b == 124 and pdepth == 0 {
+            if ibuf_len(out) + 4 > cap {
+                nb := ibuf_new(cap * 2)
+                mut k := 0
+                while k < ibuf_len(out) { ibuf_push(nb, ibuf_get(out, k)); k += 1 }
+                buf_free(move out)
+                out = nb
+                cap = cap * 2
+            }
+            ibuf_push(out, seg_s)
+            ibuf_push(out, i)
+            seg_s = i + 1
+        }
+        i += 1
+    }
+    if pdepth != 0 or in_br { ibuf_truncate(out, 0); return out }
+    if ibuf_len(out) + 4 > cap {
+        nb := ibuf_new(cap * 2)
+        mut k := 0
+        while k < ibuf_len(out) { ibuf_push(nb, ibuf_get(out, k)); k += 1 }
+        buf_free(move out)
+        out = nb
+    }
+    ibuf_push(out, seg_s)
+    ibuf_push(out, e)
+    return out
+}
+
+// Parse pure literal branches (supports optional `^`/`$` and whole-branch `(...)` / `(?:...)`).
+// Returns true iff ALL branches are non-empty pure literals (no `\n`/`\r`) and total count <= 128.
+fn _rxp_collect_pure_lits(pat: str, s: i64, e: i64, outer_flags: i64, depth: i64, mut lits: StrVec, lflags: IntBuf) -> bool {
+    if depth > 4 { return false }
+    alts := _rxp_split_alts(pat, s, e)
+    nb := ibuf_len(alts) / 2
+    if nb <= 0 { buf_free(move alts); return false }
+
+    mut bi := 0
+    while bi < nb {
+        if svec_len(lits) >= 128 { buf_free(move alts); return false }
+        mut bs := ibuf_get(alts, bi * 2)
+        mut be := ibuf_get(alts, bi * 2 + 1)
+        mut fl := outer_flags
+        if bs < be and str_byte(pat, bs) == 94 {
+            fl = fl | 1
+            bs += 1
+        }
+        // Check unescaped trailing `$`
+        if bs < be and str_byte(pat, be - 1) == 36 {
+            mut bslashes := 0
+            mut bk := be - 2
+            while bk >= bs and str_byte(pat, bk) == 92 { bslashes += 1; bk -= 1 }
+            if (bslashes & 1) == 0 {
+                fl = fl | 2
+                be -= 1
+            }
+        }
+        if bs >= be { buf_free(move alts); return false }
+
+        // Check whole-branch `(...)` or `(?:...)` group
+        if str_byte(pat, bs) == 40 {
+            cp := _rxp_find_close_paren(pat, bs + 1, be)
+            if cp == be - 1 {
+                mut ins := bs + 1
+                if ins + 1 < cp and str_byte(pat, ins) == 63 and str_byte(pat, ins + 1) == 58 {
+                    ins += 2
+                } else if ins < cp and str_byte(pat, ins) == 63 {
+                    // Unsupported inline group flag like `(?...)`
+                    buf_free(move alts)
+                    return false
+                }
+                if not _rxp_collect_pure_lits(pat, ins, cp, fl, depth + 1, mut lits, lflags) {
+                    buf_free(move alts)
+                    return false
+                }
+                bi += 1
+                continue
+            }
+        }
+
+        // Decode pure literal bytes
+        mut db := db_new(be - bs + 4)
+        mut i := bs
+        mut ok_lit := true
+        while i < be {
+            b := str_byte(pat, i)
+            if b == 92 {
+                if i + 1 >= be { ok_lit = false; break }
+                esc := str_byte(pat, i + 1)
+                if _rxp_is_class_or_bound_esc(esc) { ok_lit = false; break }
+                dec := _rxp_decode_esc(esc)
+                if dec == 10 or dec == 13 { ok_lit = false; break }
+                db_push_byte(mut db, dec)
+                i += 2
+            } else if b == 46 or b == 94 or b == 36 or b == 42 or b == 43 or b == 63 or b == 91 or b == 93 or b == 40 or b == 41 or b == 124 or b == 123 or b == 125 {
+                ok_lit = false
+                break
+            } else {
+                if b == 10 or b == 13 { ok_lit = false; break }
+                db_push_byte(mut db, b)
+                i += 1
+            }
+        }
+        if not ok_lit or db.len <= 0 {
+            db_free(move db)
+            buf_free(move alts)
+            return false
+        }
+        svec_push(mut lits, db_take_str(move db))
+        ibuf_push(lflags, fl)
+        bi += 1
+    }
+    buf_free(move alts)
+    return svec_len(lits) > 0
+}
+
+// Conservative 100%-sound required-literal extractor for a single branch `[bs, be)`.
+// Returns `(best_lit, flags)` where `flags` has bit 0 set ONLY if `best_lit` is strictly anchored at `^`.
+fn _rxp_extract_branch_req(pat: str, bs: i64, be: i64, icase: bool) -> (str, i64) {
+    mut i := bs
+    mut cur := db_new(64)
+    mut cur_anchored := false
+    mut cur_min_rank := 100
+    mut best_s := ""
+    mut best_fl := 0
+    mut best_score := -1
+
+    mut at_start_caret := false
+    if i < be and str_byte(pat, i) == 94 {
+        at_start_caret = true
+        i += 1
+    }
+
+    while i < be {
+        b := str_byte(pat, i)
+        if b == 36 and i == be - 1 {
+            break
+        }
+        if b == 40 {
+            // Flush current run & skip parenthesized group + quantifier
+            if cur.len > 0 {
+                sc := cur.len * 20 + (100 - cur_min_rank) + (if cur_anchored { 30 } else { 0 })
+                if sc > best_score {
+                    best_score = sc
+                    best_s = db_to_str(cur)
+                    best_fl = if cur_anchored { 1 } else { 0 }
+                }
+                db_clear(mut cur)
+                cur_anchored = false
+                cur_min_rank = 100
+            }
+            at_start_caret = false
+            cp := _rxp_find_close_paren(pat, i + 1, be)
+            if cp < 0 { break }
+            (ql, _, _) := _rxp_parse_quant(pat, cp + 1, be)
+            if ql < 0 { break }
+            i = cp + 1 + ql
+            continue
+        }
+        if b == 91 {
+            if cur.len > 0 {
+                sc := cur.len * 20 + (100 - cur_min_rank) + (if cur_anchored { 30 } else { 0 })
+                if sc > best_score {
+                    best_score = sc
+                    best_s = db_to_str(cur)
+                    best_fl = if cur_anchored { 1 } else { 0 }
+                }
+                db_clear(mut cur)
+                cur_anchored = false
+                cur_min_rank = 100
+            }
+            at_start_caret = false
+            cb := _rxp_find_close_bracket(pat, i + 1, be)
+            if cb < 0 { break }
+            (ql, _, _) := _rxp_parse_quant(pat, cb + 1, be)
+            if ql < 0 { break }
+            i = cb + 1 + ql
+            continue
+        }
+        if b == 46 {
+            if cur.len > 0 {
+                sc := cur.len * 20 + (100 - cur_min_rank) + (if cur_anchored { 30 } else { 0 })
+                if sc > best_score {
+                    best_score = sc
+                    best_s = db_to_str(cur)
+                    best_fl = if cur_anchored { 1 } else { 0 }
+                }
+                db_clear(mut cur)
+                cur_anchored = false
+                cur_min_rank = 100
+            }
+            at_start_caret = false
+            (ql, _, _) := _rxp_parse_quant(pat, i + 1, be)
+            if ql < 0 { break }
+            i = i + 1 + ql
+            continue
+        }
+        if b == 92 {
+            if i + 1 >= be { break }
+            esc := str_byte(pat, i + 1)
+            if esc == 98 or esc == 66 {
+                // \b / \B word boundary does not consume a char, does not invalidate adjacency,
+                // wait: flush conservatively (or keep? \b is zero-width, flushing is 100% safe!)
+                if cur.len > 0 {
+                    sc := cur.len * 20 + (100 - cur_min_rank) + (if cur_anchored { 30 } else { 0 })
+                    if sc > best_score {
+                        best_score = sc
+                        best_s = db_to_str(cur)
+                        best_fl = if cur_anchored { 1 } else { 0 }
+                    }
+                    db_clear(mut cur)
+                    cur_anchored = false
+                    cur_min_rank = 100
+                }
+                at_start_caret = false
+                i += 2
+                continue
+            }
+            (ql, min_r, _) := _rxp_parse_quant(pat, i + 2, be)
+            if ql < 0 { break }
+            if _rxp_is_class_or_bound_esc(esc) {
+                if cur.len > 0 {
+                    sc := cur.len * 20 + (100 - cur_min_rank) + (if cur_anchored { 30 } else { 0 })
+                    if sc > best_score {
+                        best_score = sc
+                        best_s = db_to_str(cur)
+                        best_fl = if cur_anchored { 1 } else { 0 }
+                    }
+                    db_clear(mut cur)
+                    cur_anchored = false
+                    cur_min_rank = 100
+                }
+                at_start_caret = false
+                i = i + 2 + ql
+                continue
+            }
+            dec := _rxp_decode_esc(esc)
+            if dec == 10 or dec == 13 or min_r == 0 {
+                if cur.len > 0 {
+                    sc := cur.len * 20 + (100 - cur_min_rank) + (if cur_anchored { 30 } else { 0 })
+                    if sc > best_score {
+                        best_score = sc
+                        best_s = db_to_str(cur)
+                        best_fl = if cur_anchored { 1 } else { 0 }
+                    }
+                    db_clear(mut cur)
+                    cur_anchored = false
+                    cur_min_rank = 100
+                }
+                at_start_caret = false
+                i = i + 2 + ql
+                continue
+            }
+            if cur.len == 0 and at_start_caret { cur_anchored = true }
+            at_start_caret = false
+            db_push_byte(mut cur, dec)
+            rk := _rxp_byte_rank(dec, icase)
+            if rk < cur_min_rank { cur_min_rank = rk }
+            if ql > 0 {
+                // min_r >= 1 with quantifier: 1 copy is guaranteed, break run after it
+                sc := cur.len * 20 + (100 - cur_min_rank) + (if cur_anchored { 30 } else { 0 })
+                if sc > best_score {
+                    best_score = sc
+                    best_s = db_to_str(cur)
+                    best_fl = if cur_anchored { 1 } else { 0 }
+                }
+                db_clear(mut cur)
+                cur_anchored = false
+                cur_min_rank = 100
+            }
+            i = i + 2 + ql
+            continue
+        }
+        // Ordinary literal char (or unescaped meta)
+        (ql, min_r, _) := _rxp_parse_quant(pat, i + 1, be)
+        if ql < 0 { break }
+        if b == 10 or b == 13 or min_r == 0 {
+            if cur.len > 0 {
+                sc := cur.len * 20 + (100 - cur_min_rank) + (if cur_anchored { 30 } else { 0 })
+                if sc > best_score {
+                    best_score = sc
+                    best_s = db_to_str(cur)
+                    best_fl = if cur_anchored { 1 } else { 0 }
+                }
+                db_clear(mut cur)
+                cur_anchored = false
+                cur_min_rank = 100
+            }
+            at_start_caret = false
+            i = i + 1 + ql
+            continue
+        }
+        if cur.len == 0 and at_start_caret { cur_anchored = true }
+        at_start_caret = false
+        db_push_byte(mut cur, b)
+        rk := _rxp_byte_rank(b, icase)
+        if rk < cur_min_rank { cur_min_rank = rk }
+        if ql > 0 {
+            sc := cur.len * 20 + (100 - cur_min_rank) + (if cur_anchored { 30 } else { 0 })
+            if sc > best_score {
+                best_score = sc
+                best_s = db_to_str(cur)
+                best_fl = if cur_anchored { 1 } else { 0 }
+            }
+            db_clear(mut cur)
+            cur_anchored = false
+            cur_min_rank = 100
+        }
+        i = i + 1 + ql
+    }
+
+    if cur.len > 0 {
+        sc := cur.len * 20 + (100 - cur_min_rank) + (if cur_anchored { 30 } else { 0 })
+        if sc > best_score {
+            best_s = db_to_str(cur)
+            best_fl = if cur_anchored { 1 } else { 0 }
+        }
+    }
+    db_free(move cur)
+    return (best_s, best_fl)
+}
+
+// Build flat needle table + greedy rare-byte AVX2 index from `(lits, lflags)`.
+fn _rxp_build_needles(mode: i64, icase: bool, need_verify: bool, lits: StrVec, lflags: IntBuf, move rx: Regex) -> RxPlan {
+    nc := svec_len(lits)
+    mut tot_bytes := 0
+    mut all_sa := true
+    mut k := 0
+    while k < nc {
+        tot_bytes += str_len(svec_get(lits, k)) + 1
+        if (ibuf_get(lflags, k) & 1) == 0 { all_sa = false }
+        k += 1
+    }
+
+    unsafe {
+        nbuf := mem_alloc_aligned(if tot_bytes < 64 { 64 } else { tot_bytes + 16 })
+        nmeta := mem_alloc_aligned((nc + 1) * 5 * 8)
+        ubytes := mem_alloc_aligned(16 * 8)
+        bhead := mem_alloc_aligned(256 * 8)
+        bnodes := mem_alloc_aligned((nc * 2 + 4) * 2 * 8)
+
+        mut hi := 0
+        while hi < 256 { ptr_write_i64(bhead, hi, -1); hi += 1 }
+
+        mut off := 0
+        k = 0
+        while k < nc {
+            s := svec_get(lits, k)
+            sl := str_len(s)
+            if sl > 0 { mem_copy(nbuf + off, s as i64, sl) }
+            ptr_write_u8(nbuf, off + sl, 0)
+            ptr_write_i64(nmeta, k * 5, off)
+            ptr_write_i64(nmeta, k * 5 + 1, sl)
+            ptr_write_i64(nmeta, k * 5 + 2, ibuf_get(lflags, k))
+            ptr_write_i64(nmeta, k * 5 + 3, 0)
+            ptr_write_i64(nmeta, k * 5 + 4, if sl > 0 { ptr_read_u8(nbuf, off) } else { 0 })
+            off += sl + 1
+            k += 1
+        }
+
+        mut u_cnt := 0
+        mut bm0 := 0
+        mut bm1 := 0
+        mut bm2 := 0
+        mut bm3 := 0
+        mut node_used := 0
+
+        if nc >= 2 {
+            // Greedy rare-byte selection (or first-byte when all_start_anchored)
+            k = 0
+            while k < nc {
+                n_off := ptr_read_i64(nmeta, k * 5)
+                n_len := ptr_read_i64(nmeta, k * 5 + 1)
+                mut chosen_off := 0
+                mut chosen_b := ptr_read_u8(nbuf, n_off)
+
+                if not all_sa {
+                    // Step 1: check if any reasonably rare byte in needle is ALREADY in u_bytes
+                    mut best_reused_off := -1
+                    mut best_reused_rk := 999
+                    mut best_new_off := 0
+                    mut best_new_rk := 999
+                    mut j := 0
+                    while j < n_len {
+                        cb := ptr_read_u8(nbuf, n_off + j)
+                        rk := _rxp_byte_rank(cb, icase)
+                        if rk < best_new_rk {
+                            best_new_rk = rk
+                            best_new_off = j
+                        }
+                        if u_cnt > 0 and rk <= (if u_cnt >= 6 { 30 } else { 12 }) {
+                            chk_b := if icase { _rxp_lower(cb) } else { cb }
+                            if _rxp_bm_has(bm0, bm1, bm2, bm3, chk_b) {
+                                if rk < best_reused_rk {
+                                    best_reused_rk = rk
+                                    best_reused_off = j
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                    if best_reused_off >= 0 and (best_reused_rk <= best_new_rk + 12 or u_cnt >= 7) {
+                        chosen_off = best_reused_off
+                    } else {
+                        chosen_off = best_new_off
+                    }
+                    chosen_b = ptr_read_u8(nbuf, n_off + chosen_off)
+                }
+
+                ptr_write_i64(nmeta, k * 5 + 3, chosen_off)
+                ptr_write_i64(nmeta, k * 5 + 4, chosen_b)
+
+                // Register `chosen_b` (and opposite case if icase + ASCII alpha) into bitmap, u_bytes, and bucket list!
+                b_lo := if icase { _rxp_lower(chosen_b) } else { chosen_b }
+                b_hi := if icase { _rxp_upper(chosen_b) } else { chosen_b }
+
+                // Insert b_lo
+                if not _rxp_bm_has(bm0, bm1, bm2, bm3, b_lo) {
+                    if b_lo < 64 { bm0 = bm0 | (1 << b_lo) }
+                    else if b_lo < 128 { bm1 = bm1 | (1 << (b_lo - 64)) }
+                    else if b_lo < 192 { bm2 = bm2 | (1 << (b_lo - 128)) }
+                    else { bm3 = bm3 | (1 << (b_lo - 192)) }
+                    if u_cnt < 16 { ptr_write_i64(ubytes, u_cnt, b_lo) }
+                    u_cnt += 1
+                }
+                ptr_write_i64(bnodes, node_used * 2, k)
+                ptr_write_i64(bnodes, node_used * 2 + 1, ptr_read_i64(bhead, b_lo))
+                ptr_write_i64(bhead, b_lo, node_used)
+                node_used += 1
+
+                if b_hi != b_lo {
+                    if not _rxp_bm_has(bm0, bm1, bm2, bm3, b_hi) {
+                        if b_hi < 64 { bm0 = bm0 | (1 << b_hi) }
+                        else if b_hi < 128 { bm1 = bm1 | (1 << (b_hi - 64)) }
+                        else if b_hi < 192 { bm2 = bm2 | (1 << (b_hi - 128)) }
+                        else { bm3 = bm3 | (1 << (b_hi - 192)) }
+                        if u_cnt < 16 { ptr_write_i64(ubytes, u_cnt, b_hi) }
+                        u_cnt += 1
+                    }
+                    ptr_write_i64(bnodes, node_used * 2, k)
+                    ptr_write_i64(bnodes, node_used * 2 + 1, ptr_read_i64(bhead, b_hi))
+                    ptr_write_i64(bhead, b_hi, node_used)
+                    node_used += 1
+                }
+
+                k += 1
+            }
+        }
+
+        return RxPlan(
+            mode = mode,
+            ignore_case = icase,
+            need_verify = need_verify,
+            all_start_anchored = all_sa,
+            n_count = nc,
+            n_buf = nbuf,
+            n_meta = nmeta,
+            u_count = u_cnt,
+            u_bytes = ubytes,
+            b_head = bhead,
+            b_nodes = bnodes,
+            bm0 = bm0,
+            bm1 = bm1,
+            bm2 = bm2,
+            bm3 = bm3,
+            rx = rx
+        )
+    }
+}
+
+fn _rxp_empty_plan(mode: i64, icase: bool, move rx: Regex) -> RxPlan {
+    return RxPlan(
+        mode = mode,
+        ignore_case = icase,
+        need_verify = false,
+        all_start_anchored = false,
+        n_count = 0,
+        n_buf = 0,
+        n_meta = 0,
+        u_count = 0,
+        u_bytes = 0,
+        b_head = 0,
+        b_nodes = 0,
+        bm0 = 0,
+        bm1 = 0,
+        bm2 = 0,
+        bm3 = 0,
+        rx = rx
+    )
+}
+
+fn rxp_free(move p: RxPlan) {
+    unsafe {
+        if p.n_buf != 0 { mem_free_aligned(p.n_buf) }
+        if p.n_meta != 0 { mem_free_aligned(p.n_meta) }
+        if p.u_bytes != 0 { mem_free_aligned(p.u_bytes) }
+        if p.b_head != 0 { mem_free_aligned(p.b_head) }
+        if p.b_nodes != 0 { mem_free_aligned(p.b_nodes) }
+    }
+    regex_free(move p.rx)
+}
+
+fn rxp_compile(pat: str, ignore_case: bool, use_regex: bool) -> RxPlan {
+    if str_len(pat) == 0 {
+        return _rxp_empty_plan(6, ignore_case, Regex(code = ibuf_new(0), has_start_anchor = false, has_end_anchor = false, ignore_case = ignore_case))
+    }
+
+    if not use_regex {
+        if str_find_byte(pat, 10, 0) >= 0 {
+            return _rxp_empty_plan(6, ignore_case, Regex(code = ibuf_new(0), has_start_anchor = false, has_end_anchor = false, ignore_case = ignore_case))
+        }
+        if str_find_byte(pat, 13, 0) >= 0 {
+            rx_cr := regex_compile_flags(regex_escape(pat), ignore_case) or Regex(code = ibuf_new(0), has_start_anchor = false, has_end_anchor = false, ignore_case = ignore_case)
+            return _rxp_empty_plan(5, ignore_case, move rx_cr)
+        }
+        mut lits := svec_new(2, str_len(pat) + 16)
+        lflags := ibuf_new(2)
+        svec_push(mut lits, pat)
+        ibuf_push(lflags, 0)
+        plan := _rxp_build_needles(1, ignore_case, false, lits, lflags, Regex(code = ibuf_new(0), has_start_anchor = false, has_end_anchor = false, ignore_case = ignore_case))
+        svec_free(move lits)
+        buf_free(move lflags)
+        return plan
+    }
+
+    mut eff_ci := ignore_case
+    mut eff_pat := pat
+    if str_starts_with(eff_pat, "(?i)") {
+        eff_ci = true
+        eff_pat = str_slice(eff_pat, 4, str_len(eff_pat))
+    }
+    norm_pat := _rxp_normalize_lazy(eff_pat)
+    nlen := str_len(norm_pat)
+    if nlen == 0 {
+        rx0 := regex_compile_flags("", eff_ci) or Regex(code = ibuf_new(0), has_start_anchor = false, has_end_anchor = false, ignore_case = eff_ci)
+        return _rxp_empty_plan(5, eff_ci, move rx0)
+    }
+
+    // Tier 1-3: Try pure literal / anchored-literal / multi-literal alternation (up to 128 branches!)
+    mut lits := svec_new(16, nlen + 64)
+    lflags := ibuf_new(132)
+    if _rxp_collect_pure_lits(norm_pat, 0, nlen, 0, 0, mut lits, lflags) {
+        cnt := svec_len(lits)
+        mut mode := 3
+        if cnt == 1 {
+            mode = if ibuf_get(lflags, 0) == 0 { 1 } else { 2 }
+        }
+        plan := _rxp_build_needles(mode, eff_ci, false, lits, lflags, Regex(code = ibuf_new(0), has_start_anchor = false, has_end_anchor = false, ignore_case = eff_ci))
+        svec_free(move lits)
+        buf_free(move lflags)
+        return plan
+    }
+    svec_free(move lits)
+    buf_free(move lflags)
+
+    // Compile full regex bytecode for Tier 4 & Tier 5
+    rx := regex_compile_flags(norm_pat, eff_ci) or Regex(code = ibuf_new(0), has_start_anchor = false, has_end_anchor = false, ignore_case = eff_ci)
+    if ibuf_len(rx.code) == 0 {
+        return _rxp_empty_plan(0, eff_ci, move rx)
+    }
+
+    // Tier 4: Extract sound required-literal prefilter (if EVERY top-level branch has a strong required literal)
+    alts := _rxp_split_alts(norm_pat, 0, nlen)
+    nb := ibuf_len(alts) / 2
+    if nb >= 1 and nb <= 32 {
+        mut rlits := svec_new(nb + 2, nlen + 64)
+        rflags := ibuf_new(nb + 2)
+        mut all_good := true
+        mut bi := 0
+        while bi < nb {
+            bs := ibuf_get(alts, bi * 2)
+            be := ibuf_get(alts, bi * 2 + 1)
+            (rl, rfl) := _rxp_extract_branch_req(norm_pat, bs, be, eff_ci)
+            rlen := str_len(rl)
+            if rlen <= 0 {
+                all_good = false
+                break
+            }
+            // Reject single-byte high-frequency unanchored prefilter (e.g. just ' ' or 'e')
+            if rlen == 1 and rfl == 0 and _rxp_byte_rank(str_byte(rl, 0), eff_ci) > 25 {
+                all_good = false
+                break
+            }
+            svec_push(mut rlits, rl)
+            ibuf_push(rflags, rfl)
+            bi += 1
+        }
+        buf_free(move alts)
+        if all_good and svec_len(rlits) == nb {
+            plan := _rxp_build_needles(4, eff_ci, true, rlits, rflags, move rx)
+            svec_free(move rlits)
+            buf_free(move rflags)
+            return plan
+        }
+        svec_free(move rlits)
+        buf_free(move rflags)
+        return _rxp_empty_plan(5, eff_ci, move rx)
+    }
+    buf_free(move alts)
+
+    // Tier 5: General raw-pointer regex VM
+    return _rxp_empty_plan(5, eff_ci, move rx)
+}
+
+@test
+fn test_fast_rx_plans_and_accuracy() {
+    // 1. Verify plan classification for all tiers
+    p1 := rxp_compile("mem_alloc_aligned", false, true)
+    assert(p1.mode == 1 and p1.n_count == 1)
+    rxp_free(move p1)
+
+    p2 := rxp_compile("^fn ", false, true)
+    assert(p2.mode == 2 and p2.all_start_anchored)
+    rxp_free(move p2)
+
+    p3 := rxp_compile("^fn analyze_semantics_and_perceus|check_block|check_stmt|check_expr", false, true)
+    assert(p3.mode == 3 and p3.n_count == 4 and p3.u_count <= 3)
+    rxp_free(move p3)
+
+    p3a := rxp_compile("^(?:fn str_|struct )", false, true)
+    assert(p3a.mode == 3 and p3a.all_start_anchored and p3a.n_count == 2)
+    rxp_free(move p3a)
+
+    p4 := rxp_compile("fn [a-z_]+_new\\(", false, true)
+    assert(p4.mode == 4 and p4.need_verify and p4.n_count == 1)
+    rxp_free(move p4)
+
+    p4b := rxp_compile("ptr_read_u8.*ptr_write_u8", false, true)
+    assert(p4b.mode == 4 and p4b.need_verify)
+    rxp_free(move p4b)
+
+    p5 := rxp_compile("^[0-9]+\\s*:", false, true)
+    assert(p5.mode == 5)
+    rxp_free(move p5)
+
+    p_bad := rxp_compile("[unclosed", false, true)
+    assert(p_bad.mode == 0)
+    rxp_free(move p_bad)
+
+    p_lazy := rxp_compile("fn .*?\\(", false, true)
+    assert(p_lazy.mode == 4 and p_lazy.need_verify)
+    rxp_free(move p_lazy)
+
+    // 2. Functional matching verification over sample buffer
+    sample := "// comment line\r\nfn analyze_semantics_and_perceus() {\r\n    x := check_stmt(1)\r\n    y := db_new(64)\r\n    fn not_start()\r\n}\r\n"
+    unsafe {
+        sp := sample as i64
+        sn := str_len(sample)
+
+        // Anchored `^fn ` must hit line 2 only, NOT line 5 (`    fn not_start()`)
+        pa := rxp_compile("^fn ", false, true)
+        m1 := rxp_find_candidate(pa, sp, sn, 0)
+        assert(m1 == 17)
+        m2 := rxp_find_candidate(pa, sp, sn, m1 + 1)
+        assert(m2 < 0)
+        rxp_free(move pa)
+
+        // Mixed anchored/unanchored multi-lit
+        pm := rxp_compile("^fn analyze_semantics_and_perceus|check_block|check_stmt|check_expr", false, true)
+        k1 := rxp_find_candidate(pm, sp, sn, 0)
+        assert(k1 >= 17 and k1 < 55)
+        nl1 := rxp_find_byte_avx2(sp, sn, k1, 10)
+        k2 := rxp_find_candidate(pm, sp, sn, nl1 + 1)
+        assert(k2 > nl1)
+        rxp_free(move pm)
+
+        // Case-insensitive AVX2 substring
+        pi := rxp_compile("CHECK_STMT", true, true)
+        mi := rxp_find_candidate(pi, sp, sn, 0)
+        assert(mi > 50)
+        rxp_free(move pi)
+
+        // End-anchor with CRLF
+        pe := rxp_compile("db_new\\(64\\)$", false, true)
+        assert(pe.mode == 2)
+        me := rxp_find_candidate(pe, sp, sn, 0)
+        assert(me > 70)
+        rxp_free(move pe)
+    }
+}

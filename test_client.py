@@ -85,10 +85,12 @@ class _McpSession:
             raise RuntimeError("Server did not respond: %s" % self.proc.stderr.read())
         return json.loads(line)
 
-    def ax_exec(self, ops, cwd=None, max_output=24000):
+    def ax_exec(self, ops, cwd=None, max_output=24000, timeout=None):
         args = {"ops": ops, "max_output": max_output}
         if cwd is not None:
             args["cwd"] = cwd
+        if timeout is not None:
+            args["timeout"] = timeout
         return self.rpc("tools/call", {"name": "ax_exec", "arguments": args})
 
     def py_exec(self, code, cwd=None, timeout=60):
@@ -153,6 +155,26 @@ def test_core_repl():
             assert "got:ax_sh_ok" in axb_txt and "function ax_sym_fn" in axb_txt and "class AxSymCls" in axb_txt, axb_txt
             assert "-- sub/c.txt --" in axb_txt, axb_txt
 
+            # Regression: anchored regex, multi-branch alternation, subdir traversal, files_only with ^, glob top-only vs recursive, append, deletion edit, & parallel waves
+            axr = sess.ax_exec([
+                {"op": "create_file", "path": "nested/deep.ax", "content": "// hdr\r\nfn target_one() {\r\n    check_stmt(1)\r\n}\r\n    fn indented_skip()\r\n"},
+                {"op": "create_file", "path": ".env", "content": "K=1\n"},
+                {"op": "write", "path": "a.txt", "content": "FOUR\n", "append": True},
+                {"op": "grep", "path": ".", "pattern": "^fn ", "files_only": True},
+                {"op": "grep", "path": "nested/deep.ax", "pattern": "^fn target_one|check_stmt|missing_alt"},
+                {"op": "grep", "path": "nested/deep.ax", "pattern": "^fn "},
+                {"op": "grep", "path": ".", "pattern": "check_stmt\\(1\\)$"},
+                {"op": "glob", "pattern": "*.ax", "path": "."},
+                {"op": "glob", "pattern": "nested/*.ax", "path": "."},
+                {"op": "glob", "pattern": ".env", "path": "."},
+                {"op": "read", "path": "a.txt"},
+            ], cwd=ax_tmp)
+            axr_txt = axr["result"]["content"][0]["text"]
+            assert axr["result"]["isError"] is False, axr_txt
+            assert "nested/deep.ax" in axr_txt and "deep.ax:2: fn target_one()" in axr_txt and "deep.ax:3:     check_stmt(1)" in axr_txt, axr_txt
+            assert "indented_skip" not in axr_txt and "=== [7] glob ===\n\n=== [8] glob ===\nnested/deep.ax" in axr_txt, axr_txt
+            assert "=== [9] glob ===\n.env" in axr_txt and "FOUR" in axr_txt, axr_txt
+
         # Lazy Python worker startup + persistent REPL checks
         t0 = time.perf_counter()
         r1 = sess.py_exec("import os\nx = 41\nprint(os.getcwd())", cwd=BASE)
@@ -195,6 +217,25 @@ def test_core_repl():
 
         r_to = sess.py_exec("import time; time.sleep(3)", timeout=1)
         assert r_to["result"]["isError"] is True and "Timed out" in r_to["result"]["content"][0]["text"]
+
+        # Regression: raw OS fd 1 stray writes + >4KB/>64KB scripts + large responses must never deadlock
+        r_fd1 = sess.py_exec("import os\nos.write(1, b'STRAY_FD1\\nMORE_STRAY\\n')\n'A' * 12000")
+        assert r_fd1["result"]["isError"] is False and "AAAA" in r_fd1["result"]["content"][0]["text"], r_fd1
+        big_5k = "# " + ("x" * 5000) + "\nprint('BIG_5K_OK')"
+        r_5k = sess.py_exec(big_5k)
+        assert r_5k["result"]["isError"] is False and "BIG_5K_OK" in r_5k["result"]["content"][0]["text"], r_5k
+        big_80k = "# " + ("y" * 80000) + "\nprint('BIG_80K_OK')"
+        r_80k = sess.py_exec(big_80k)
+        assert r_80k["result"]["isError"] is False and "BIG_80K_OK" in r_80k["result"]["content"][0]["text"], r_80k
+
+        # Regression: ax_exec ls recursive=true + batch timeout enforcement
+        r_ls_rec = sess.ax_exec({"op": "ls", "path": "src_ax", "recursive": True}, cwd=BASE)
+        assert r_ls_rec["result"]["isError"] is False and "main.ax" in r_ls_rec["result"]["content"][0]["text"], r_ls_rec
+        t_axto = time.perf_counter()
+        r_axto = sess.ax_exec({"op": "sh", "cmd": f'"{sys.executable}" -c "import time; time.sleep(5)"'}, timeout=1)
+        axto_s = time.perf_counter() - t_axto
+        assert r_axto["result"]["isError"] is True and "TIMEOUT" in r_axto["result"]["content"][0]["text"], r_axto
+        assert axto_s < 4.5, f"ax_exec timeout took too long: {axto_s:.2f}s"
 
         sess.py_reset()
         r6 = sess.py_exec("import os; print('x' in globals(), os.getcwd())")
@@ -248,9 +289,12 @@ assert me["replacements"] == 2
 assert read("src/app.py") == "alpha = 10\\nbeta = 20\\ngamma = 30\\n"
 
 # 2. glob / grep / ls / tree with ignore pruning & Axon SWAR fast path
+write(".env", "ENV_OK=1\\n")
 py_files = glob("**/*.py")
 assert py_files == ["local_mod.py", "src/app.py", "src/sub/helper.py"], py_files
 assert glob("*.py") == ["local_mod.py"], glob("*.py")
+assert glob("src/sub/*.py") == ["src/sub/helper.py"], glob("src/sub/*.py")
+assert glob(".env") == [".env"], glob(".env")
 
 hits_lit = grep("beta = 20")
 assert hits_lit.files() == ["src/app.py", "src/tieng_viet.txt"], hits_lit
@@ -260,7 +304,12 @@ hits_icase = grep("WITH_TAB", ignore_case=True)
 assert len(hits_icase) == 1 and "dòng 2\\twith_tab" in hits_icase[0]["text"], hits_icase
 hits = grep("beta = 20|greet")
 assert sorted(hits.files()) == ["src/app.py", "src/sub/helper.py", "src/tieng_viet.txt"], hits
+assert grep("^def ", files_only=True) == ["src/sub/helper.py"]
+assert len(grep("beta = 20$")) == 2
 assert len(grep("secret_token")) == 0
+# Regression: cross-newline regex must NEVER false-positive across line breaks!
+assert len(grep(r"alpha = 10\\s+beta = 20")) == 0
+assert grep(r"alpha = 10\\s+beta = 20", files_only=True) == []
 
 assert any(e["name"] == "src" and e["type"] == "dir" for e in ls("."))
 assert "helper.py" in tree(".")

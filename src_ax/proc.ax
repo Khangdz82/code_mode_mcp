@@ -12,6 +12,8 @@ use src_ax::jsonx
 struct PxApi {
     k32: i64
     ws2: i64
+    h_stdin: i64
+    h_stdout: i64
     f_mb: i64
     f_wc: i64
     f_std: i64
@@ -30,6 +32,14 @@ struct PxApi {
     f_modfn: i64
     f_geva: i64
     f_seva: i64
+    f_ff: i64
+    f_ffex: i64
+    f_fn: i64
+    f_fc: i64
+    f_gs: i64
+    f_sfp: i64
+    f_mv: i64
+    f_del: i64
     f_select: i64
     f_gsname: i64
     f_ioctlsock: i64
@@ -39,17 +49,33 @@ struct PxApi {
     s_rfds: i64
     s_tv: i64
     s_chunk: i64
+    ff_fdata: i64
+    ff_wbuf: i64
+    ff_nbuf: i64
+    ff_fbuf_meta: i64
 }
 
 fn px_init() -> PxApi {
     k32 := ffi_open_one("kernel32.dll")
     ws2 := ffi_open_one("ws2_32.dll")
+    f_std := ffi_sym(k32, "GetStdHandle")
+    h_in := if f_std != 0 { ffi_call1(f_std, -10) } else { 0 }
+    h_out := if f_std != 0 { ffi_call1(f_std, -11) } else { 0 }
+    meta := ffi_alloc(64)
+    if meta != 0 {
+        ffi_write_i64(meta, 0, 0)
+        ffi_write_i64(meta, 1, 0)
+        ffi_write_i64(meta, 2, ffi_alloc(16))
+        ffi_write_i64(meta, 3, 0)
+    }
     return PxApi(
         k32 = k32,
         ws2 = ws2,
+        h_stdin = h_in,
+        h_stdout = h_out,
         f_mb = ffi_sym(k32, "MultiByteToWideChar"),
         f_wc = ffi_sym(k32, "WideCharToMultiByte"),
-        f_std = ffi_sym(k32, "GetStdHandle"),
+        f_std = f_std,
         f_pipe = ffi_sym(k32, "CreatePipe"),
         f_shinfo = ffi_sym(k32, "SetHandleInformation"),
         f_cpw = ffi_sym(k32, "CreateProcessW"),
@@ -65,6 +91,14 @@ fn px_init() -> PxApi {
         f_modfn = ffi_sym(k32, "GetModuleFileNameW"),
         f_geva = ffi_sym(k32, "GetEnvironmentVariableA"),
         f_seva = ffi_sym(k32, "SetEnvironmentVariableA"),
+        f_ff = ffi_sym(k32, "FindFirstFileW"),
+        f_ffex = ffi_sym(k32, "FindFirstFileExW"),
+        f_fn = ffi_sym(k32, "FindNextFileW"),
+        f_fc = ffi_sym(k32, "FindClose"),
+        f_gs = ffi_sym(k32, "GetFileSizeEx"),
+        f_sfp = ffi_sym(k32, "SetFilePointerEx"),
+        f_mv = ffi_sym(k32, "MoveFileExW"),
+        f_del = ffi_sym(k32, "DeleteFileW"),
         f_select = ffi_sym(ws2, "select"),
         f_gsname = ffi_sym(ws2, "getsockname"),
         f_ioctlsock = ffi_sym(ws2, "ioctlsocket"),
@@ -73,7 +107,11 @@ fn px_init() -> PxApi {
         s_box2 = ffi_alloc(16),
         s_rfds = ffi_alloc(8 + 64 * 8),
         s_tv = ffi_alloc(16),
-        s_chunk = ffi_alloc(65544)
+        s_chunk = ffi_alloc(65544),
+        ff_fdata = ffi_alloc(640),
+        ff_wbuf = ffi_alloc(8192),
+        ff_nbuf = ffi_alloc(4096),
+        ff_fbuf_meta = meta
     )
 }
 
@@ -212,21 +250,25 @@ fn px_env_set(api: PxApi, name: str, val: str, present: bool) {
 
 // Buffered chunked stdin line reader (`-1` on EOF, `>= 0` line length in `out_line` without `\r\n`).
 fn px_stdin_read_line(api: PxApi, mut st_buf: DynBuf, mut out_line: DynBuf) -> i64 {
-    h_in := ffi_call1(api.f_std, -10) // STD_INPUT_HANDLE
-    nread_box := ffi_alloc(16)
-    chunk := ffi_alloc(65536)
-    av := ffi_alloc(64)
+    h_in := if api.h_stdin != 0 { api.h_stdin } else { ffi_call1(api.f_std, -10) }
+    nread_box := api.s_box1
+    chunk := api.s_chunk
+    av := api.s_av
 
     mut res_len := -1
     while true {
-        // Scan st_buf for '\n' (10)
+        // Scan st_buf for '\n' (10) via AVX2 when >= 32 bytes
         mut nl_pos := -1
-        mut i := 0
-        while i < st_buf.len {
-            unsafe {
-                if ptr_read_u8(st_buf.ptr, i) == 10 { nl_pos = i; break }
+        if st_buf.len >= 32 {
+            unsafe { nl_pos = simd_find_byte(st_buf.ptr, st_buf.len, 10) }
+        } else {
+            mut i := 0
+            while i < st_buf.len {
+                unsafe {
+                    if ptr_read_u8(st_buf.ptr, i) == 10 { nl_pos = i; break }
+                }
+                i += 1
             }
-            i += 1
         }
         if nl_pos >= 0 {
             mut clean_len := nl_pos
@@ -267,19 +309,40 @@ fn px_stdin_read_line(api: PxApi, mut st_buf: DynBuf, mut out_line: DynBuf) -> i
         }
     }
 
-    ffi_free(av)
-    ffi_free(chunk)
-    ffi_free(nread_box)
     return res_len
 }
 
 fn px_stdout_write_line(api: PxApi, line: str) {
-    h_out := ffi_call1(api.f_std, -11) // STD_OUTPUT_HANDLE
-    mut db := db_new(str_len(line) + 4)
+    h_out := if api.h_stdout != 0 { api.h_stdout } else { ffi_call1(api.f_std, -11) }
+    n := str_len(line)
+    nw_box := api.s_box1
+    av := api.s_av
+    if n < 65536 {
+        // Zero-allocation fast path via pre-allocated 64KB chunk buffer
+        buf := api.s_chunk
+        unsafe {
+            if n > 0 { mem_copy(buf, line as i64, n) }
+            ptr_write_u8(buf, n, 10)
+            total := n + 1
+            mut sent := 0
+            while sent < total {
+                ptr_write_i64(nw_box, 0, 0)
+                ptr_write_i64(av, 0, h_out)
+                ptr_write_i64(av, 1, buf + sent)
+                ptr_write_i64(av, 2, total - sent)
+                ptr_write_i64(av, 3, nw_box)
+                ptr_write_i64(av, 4, 0)
+                ok_w := (c_call_v(api.f_wf, 5, av) & 0xFFFFFFFF) != 0
+                nw := ptr_read_i64(nw_box, 0) & 0xFFFFFFFF
+                if not ok_w or nw <= 0 { break }
+                sent += nw
+            }
+        }
+        return
+    }
+    mut db := db_new(n + 4)
     db_push_str(mut db, line)
     db_push_byte(mut db, 10)
-    nw_box := ffi_alloc(16)
-    av := ffi_alloc(64)
     mut sent := 0
     while sent < db.len {
         unsafe {
@@ -295,8 +358,6 @@ fn px_stdout_write_line(api: PxApi, line: str) {
             sent += nw
         }
     }
-    ffi_free(av)
-    ffi_free(nw_box)
     db_free(move db)
 }
 
@@ -373,8 +434,8 @@ fn px_spawn_pipes(api: PxApi, cmd_line: str, cwd: str, env_keys: StrVec, env_val
 
     in_r_box := ffi_alloc(16); in_w_box := ffi_alloc(16)
     out_r_box := ffi_alloc(16); out_w_box := ffi_alloc(16)
-    ok_p1 := (ffi_call4(api.f_pipe, in_r_box, in_w_box, sa, 0) & 0xFFFFFFFF) != 0
-    ok_p2 := (ffi_call4(api.f_pipe, out_r_box, out_w_box, sa, 0) & 0xFFFFFFFF) != 0
+    ok_p1 := (ffi_call4(api.f_pipe, in_r_box, in_w_box, sa, 1048576) & 0xFFFFFFFF) != 0
+    ok_p2 := (ffi_call4(api.f_pipe, out_r_box, out_w_box, sa, 1048576) & 0xFFFFFFFF) != 0
     if not ok_p1 or not ok_p2 {
         ffi_free(in_r_box); ffi_free(in_w_box); ffi_free(out_r_box); ffi_free(out_w_box); ffi_free(sa)
         return err(-1)

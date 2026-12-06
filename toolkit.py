@@ -67,9 +67,16 @@ def _normalize_ignores(ignore):
     return frozenset(ignore)
 
 
+def _norm_glob_pat(pattern):
+    pat = (pattern or "").replace("\\", "/")
+    while pat.startswith("./"):
+        pat = pat[2:]
+    return pat.lstrip("/")
+
+
 def _glob_to_regex(pattern):
     """Convert a POSIX glob pattern (supporting **) to a compiled regex."""
-    pat = pattern.replace("\\", "/").lstrip("./")
+    pat = _norm_glob_pat(pattern)
     i = 0
     n = len(pat)
     out = ["^"]
@@ -288,9 +295,11 @@ def hash_file(path, algo="sha256"):
     """Compute hex cryptographic digest of a file (sha256, sha1, md5, blake2b, etc.)."""
     import hashlib
     target = _resolve_path(path)
-    h = hashlib.new(algo)
     with open(target, "rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(fh, algo).hexdigest()
+        h = hashlib.new(algo)
+        for chunk in iter(lambda: fh.read(262144), b""):
             h.update(chunk)
     return h.hexdigest()
 
@@ -420,6 +429,8 @@ def diff(a, b, from_file="a", to_file="b", files=False, context=3):
         to_file = b if to_file == "b" else to_file
         a = read(a)
         b = read(b)
+    if a == b:
+        return ""
     return "".join(
         difflib.unified_diff(
             a.splitlines(keepends=True),
@@ -488,7 +499,7 @@ def _extract_ext_hint(pattern):
     """Return literal suffix (e.g. '.py') if pattern ends with '*<literal_ext>', else ''."""
     if not pattern:
         return ""
-    pat = pattern.replace("\\", "/")
+    pat = _norm_glob_pat(pattern)
     base = pat.rsplit("/", 1)[-1]
     if base.startswith("*.") and not any(ch in base[1:] for ch in "*?[]"):
         return base[1:]
@@ -496,35 +507,87 @@ def _extract_ext_hint(pattern):
 
 
 def _is_recursive_ext_glob(pattern):
-    pat = pattern.replace("\\", "/").lstrip("./")
-    return pat == "**/*" or (pat.startswith("**/*.") and "/" not in pat[5:] and not any(ch in pat[5:] for ch in "*?[]"))
+    pat = _norm_glob_pat(pattern)
+    return pat in ("**/*", "**") or (pat.startswith("**/*.") and "/" not in pat[5:] and not any(ch in pat[5:] for ch in "*?[]"))
+
+
+def _split_literal_prefix(pat, ignores, include_hidden):
+    """Extract maximal literal directory prefix before wildcards/final segment."""
+    parts = pat.split("/")
+    pref = []
+    for seg in parts[:-1]:
+        if not seg or seg in (".", "..") or any(ch in seg for ch in "*?[]"):
+            break
+        if seg in ignores or (not include_hidden and seg.startswith(".")):
+            return None, pat  # impossible under ignore/hidden rules
+        pref.append(seg)
+    if not pref:
+        return "", pat
+    return "/".join(pref), "/".join(parts[len(pref):])
 
 
 def glob(pattern, root=".", include_hidden=False, ignore=DEFAULT_IGNORES, limit=1000):
     """Fast file discovery supporting ** globs while pruning ignored folders (.git, node_modules, etc.)."""
-    pat = pattern.replace("\\", "/")
+    pat = _norm_glob_pat(pattern)
     if pat.startswith("."):
         include_hidden = True
     root_abs = _resolve_path(root)
-    if AXON_ACTIVE and ignore == DEFAULT_IGNORES and os.path.isdir(root_abs):
-        ext_hint = _extract_ext_hint(pat)
-        if _is_recursive_ext_glob(pat):
-            ax_paths = ax_walk_files(root_abs, ext=ext_hint, include_hidden=include_hidden, limit=100000)
-            if ax_paths is not None:
+    ignores = _normalize_ignores(ignore)
+    if not os.path.isdir(root_abs):
+        return []
+
+    sub_pref, rest_pat = _split_literal_prefix(pat, ignores, include_hidden)
+    if sub_pref is None:
+        return []
+    scan_root = os.path.join(root_abs, sub_pref.replace("/", os.sep)) if sub_pref else root_abs
+    if not os.path.isdir(scan_root):
+        return []
+
+    # Fast top-level single-directory scan (e.g. `*.py`, `src/codegen/*.ax`) — never walks subdirs!
+    if "/" not in rest_pat and rest_pat != "**":
+        matcher = _glob_to_regex(pat)
+        ext_hint = _extract_ext_hint(rest_pat)
+        matched = []
+        try:
+            with os.scandir(scan_root) as it:
+                for entry in it:
+                    name = entry.name
+                    if not include_hidden and name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    if ext_hint and not name.endswith(ext_hint):
+                        continue
+                    rel = f"{sub_pref}/{name}" if sub_pref else name
+                    if matcher.match(rel):
+                        matched.append(rel)
+        except OSError:
+            return []
+        matched.sort()
+        return matched[:limit]
+
+    if AXON_ACTIVE and ignore == DEFAULT_IGNORES:
+        ext_hint = _extract_ext_hint(rest_pat)
+        ax_paths = ax_walk_files(scan_root, ext=ext_hint, include_hidden=include_hidden, limit=100000)
+        if ax_paths is not None:
+            if sub_pref:
+                ax_paths = [f"{sub_pref}/{p}" for p in ax_paths]
+            if _is_recursive_ext_glob(rest_pat):
                 ax_paths.sort()
                 return ax_paths[:limit]
-        else:
-            ax_paths = ax_walk_files(root_abs, ext=ext_hint, include_hidden=include_hidden, limit=100000)
-            if ax_paths is not None:
-                matcher = _glob_to_regex(pat)
-                matched = sorted(p for p in ax_paths if matcher.match(p))
-                return matched[:limit]
+            matcher = _glob_to_regex(pat)
+            matched = sorted(p for p in ax_paths if matcher.match(p))
+            return matched[:limit]
 
     matcher = _glob_to_regex(pat)
     matches = []
-    for _, rel in _walk_files(root=root, ignore=ignore, include_hidden=include_hidden):
-        if matcher.match(rel):
-            matches.append(rel)
+    for _, rel in _walk_files(root=scan_root, ignore=ignore, include_hidden=include_hidden):
+        full_rel = f"{sub_pref}/{rel}" if sub_pref else rel
+        if matcher.match(full_rel):
+            matches.append(full_rel)
             if len(matches) >= limit:
                 break
     return matches
@@ -561,21 +624,13 @@ class GrepResults(list):
         return self.format()
 
 
-def _scan_file_for_grep(abs_path, rel_path, rx, context, files_only):
-    try:
-        with open(abs_path, "rb") as fh:
-            head = fh.read(4096)
-            if b"\x00" in head:
-                return []
-            raw = head + fh.read()
-    except OSError:
-        return []
-    text = raw.decode("utf-8", errors="replace")
-    if not rx.search(text):
-        return []
+def _scan_lines_fallback(scan_text, rel_path, rx, context, files_only):
+    lines = scan_text.split("\n")
     if files_only:
-        return [rel_path]
-    lines = text.splitlines()
+        for line in lines:
+            if rx.search(line):
+                return [rel_path]
+        return []
     hits = []
     for idx, line in enumerate(lines):
         if rx.search(line):
@@ -585,6 +640,62 @@ def _scan_file_for_grep(abs_path, rel_path, rx, context, files_only):
                 entry["after"] = lines[idx + 1 : idx + 1 + context]
             hits.append(entry)
     return hits
+
+
+def _scan_file_for_grep(abs_path, rel_path, rx, rx_multi, context, files_only):
+    try:
+        with open(abs_path, "rb") as fh:
+            head = fh.read(4096)
+            if b"\x00" in head:
+                return []
+            raw = head + fh.read()
+    except OSError:
+        return []
+    if not raw:
+        return []
+    text = raw.decode("utf-8", errors="replace")
+    if "\r\n" in text:
+        text = text.replace("\r\n", "\n")
+    scan_text = text[:-1] if text.endswith("\n") else text
+    if not scan_text and not text:
+        return []
+
+    if rx_multi is not None:
+        first_m = rx_multi.search(scan_text)
+        if first_m is None:
+            return []
+        if context == 0:
+            hits = []
+            m = first_m
+            n = len(scan_text)
+            lineno = 1
+            scan_i = 0
+            while m is not None:
+                ms = m.start()
+                me = m.end()
+                if "\n" in scan_text[ms:me]:
+                    return _scan_lines_fallback(scan_text, rel_path, rx, context, files_only)
+                if files_only:
+                    return [rel_path]
+                if ms > scan_i:
+                    lineno += scan_text.count("\n", scan_i, ms)
+                    scan_i = ms
+                prev_nl = scan_text.rfind("\n", 0, ms)
+                ls = 0 if prev_nl < 0 else prev_nl + 1
+                nl = scan_text.find("\n", me)
+                le = n if nl < 0 else nl
+                hits.append({"file": rel_path, "line": lineno, "text": scan_text[ls:le]})
+                if nl < 0:
+                    break
+                pos = nl + 1
+                lineno += 1
+                scan_i = pos
+                m = rx_multi.search(scan_text, pos)
+            return hits
+        if files_only and "\n" not in scan_text[first_m.start():first_m.end()]:
+            return [rel_path]
+
+    return _scan_lines_fallback(scan_text, rel_path, rx, context, files_only)
 
 
 def _is_literal_pattern(pattern, regex):
@@ -598,8 +709,8 @@ def _is_literal_pattern(pattern, regex):
 def _is_simple_ext_filter(glob_filter):
     if not glob_filter:
         return True, ""
-    pat = glob_filter.replace("\\", "/").lstrip("./")
-    if pat in ("*", "**/*"):
+    pat = _norm_glob_pat(glob_filter)
+    if pat in ("**/*", "**"):
         return True, ""
     if pat.startswith("**/*.") and "/" not in pat[5:]:
         ext = "." + pat[5:]
@@ -644,26 +755,44 @@ def grep(
             return GrepResults(ax_hits)
 
     flags = re.IGNORECASE if ignore_case else 0
-    rx = re.compile(pattern if regex else re.escape(pattern), flags)
+    pat_eff = pattern if regex else re.escape(pattern)
+    rx = re.compile(pat_eff, flags)
+    use_multi = not (regex and ("\\A" in pattern or "\\Z" in pattern or "\\r" in pattern or "\r" in pattern))
+    rx_multi = re.compile(pat_eff, flags | re.MULTILINE) if use_multi else None
     glob_rx = _glob_to_regex(glob_filter) if glob_filter else None
 
     candidates = []
-    for abs_p, rel_p in _walk_files(root=path, ignore=ignore, include_hidden=include_hidden):
-        if glob_rx is not None and not glob_rx.match(rel_p):
-            continue
-        candidates.append((abs_p, rel_p))
+    if AXON_ACTIVE and ignore == DEFAULT_IGNORES and os.path.isdir(root_abs):
+        ax_ext = _extract_ext_hint(glob_filter) if glob_filter else ""
+        ax_rels = ax_walk_files(root_abs, ext=ax_ext, include_hidden=include_hidden, limit=200000)
+        if ax_rels is not None:
+            ax_rels.sort()
+            for rel_p in ax_rels:
+                if glob_rx is not None and not glob_rx.match(rel_p):
+                    continue
+                candidates.append((os.path.join(root_abs, rel_p.replace("/", os.sep)), rel_p))
+        else:
+            for abs_p, rel_p in _walk_files(root=path, ignore=ignore, include_hidden=include_hidden):
+                if glob_rx is not None and not glob_rx.match(rel_p):
+                    continue
+                candidates.append((abs_p, rel_p))
+    else:
+        for abs_p, rel_p in _walk_files(root=path, ignore=ignore, include_hidden=include_hidden):
+            if glob_rx is not None and not glob_rx.match(rel_p):
+                continue
+            candidates.append((abs_p, rel_p))
 
     out = GrepResults()
     if len(candidates) <= 20:
         for abs_p, rel_p in candidates:
-            for item in _scan_file_for_grep(abs_p, rel_p, rx, context, files_only):
+            for item in _scan_file_for_grep(abs_p, rel_p, rx, rx_multi, context, files_only):
                 out.append(item)
                 if len(out) >= max_results:
                     return out
         return out
 
     pool = _get_pool()
-    for hits in pool.map(lambda c: _scan_file_for_grep(c[0], c[1], rx, context, files_only), candidates):
+    for hits in pool.map(lambda c: _scan_file_for_grep(c[0], c[1], rx, rx_multi, context, files_only), candidates):
         for item in hits:
             out.append(item)
             if len(out) >= max_results:
@@ -969,7 +1098,8 @@ def fetch(url, method="GET", headers=None, params=None, json_body=None, data=Non
 
 
 _SYM_RX = re.compile(
-    r"^\s*(?:export\s+)?(?:async\s+)?(?P<kind>def|class|fn|struct|interface|function)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
+    r"^[ \t]*(?:export[ \t]+)?(?:pub[ \t]+)?(?:unsafe[ \t]+)?(?:async[ \t]+)?(?P<kind>def|class|fn|func|struct|interface|enum|function)[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
+    re.MULTILINE,
 )
 
 
@@ -978,6 +1108,13 @@ def find_symbols(path=".", kind=None, limit=300):
     target = _resolve_path(path)
     if os.path.isfile(target):
         files = [(target, os.path.basename(target))]
+    elif AXON_ACTIVE and os.path.isdir(target):
+        ax_rels = ax_walk_files(target, ext="", include_hidden=False, limit=100000)
+        if ax_rels is not None:
+            ax_rels.sort()
+            files = [(os.path.join(target, r.replace("/", os.sep)), r) for r in ax_rels]
+        else:
+            files = list(_walk_files(root=target, ignore=DEFAULT_IGNORES, include_hidden=False))
     else:
         files = list(_walk_files(root=target, ignore=DEFAULT_IGNORES, include_hidden=False))
 
@@ -1001,16 +1138,21 @@ def find_symbols(path=".", kind=None, limit=300):
         elif ext in (".ax", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java"):
             try:
                 with open(abs_p, "r", encoding="utf-8", errors="replace") as fh:
-                    for lineno, line in enumerate(fh, start=1):
-                        m = _SYM_RX.match(line)
-                        if m:
-                            raw_k = m.group("kind")
-                            k = "class" if raw_k in ("class", "struct", "interface") else "function"
-                            if kind and k != kind:
-                                continue
-                            out.append({"file": rel_p, "line": lineno, "kind": k, "name": m.group("name")})
-                            if len(out) >= limit:
-                                break
+                    text = fh.read()
+                lineno = 1
+                scan_i = 0
+                for m in _SYM_RX.finditer(text):
+                    raw_k = m.group("kind")
+                    k = "class" if raw_k in ("class", "struct", "interface", "enum") else "function"
+                    if kind and k != kind:
+                        continue
+                    ms = m.start()
+                    if ms > scan_i:
+                        lineno += text.count("\n", scan_i, ms)
+                        scan_i = ms
+                    out.append({"file": rel_p, "line": lineno, "kind": k, "name": m.group("name")})
+                    if len(out) >= limit:
+                        break
             except OSError:
                 pass
         if len(out) >= limit:

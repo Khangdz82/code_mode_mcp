@@ -104,7 +104,7 @@ fn _cm_tools_list_json(hub: HbHub, dll_exists: bool) -> str {
     mut db := db_new(2048)
     db_push_str(mut db, "{\"tools\":[{\"name\":\"ax_exec\",\"description\":\"")
     jx_push_escaped(mut db, ax_desc)
-    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ops\":{\"description\":\"Op object or array: [{op,...}]\"},\"cwd\":{\"type\":\"string\"},\"max_output\":{\"type\":\"integer\",\"default\":24000}},\"required\":[\"ops\"]}},{\"name\":\"py_exec\",\"description\":\"")
+    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ops\":{\"description\":\"Op object or array: [{op,...}]\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"default\":60},\"max_output\":{\"type\":\"integer\",\"default\":24000}},\"required\":[\"ops\"]}},{\"name\":\"py_exec\",\"description\":\"")
     jx_push_escaped(mut db, py_desc)
     db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\",\"default\":60},\"max_output\":{\"type\":\"integer\",\"default\":24000}},\"required\":[\"code\"]}},{\"name\":\"py_reset\",\"description\":\"")
     jx_push_escaped(mut db, rst_desc)
@@ -211,6 +211,7 @@ fn main() -> i32 {
     mut st_buf := db_new(65536)
     mut line_buf := db_new(65536)
     mut w_line := db_new(65536)
+    mut py_req_seq := 0
 
     while true {
         nread := px_stdin_read_line(api, mut st_buf, mut line_buf)
@@ -265,11 +266,15 @@ fn main() -> i32 {
                     continue
                 }
                 if str_len(req_cwd) > 0 { last_cwd = req_cwd }
+                if not fs_is_dir(last_cwd) { last_cwd = sys_cwd() }
+                mut to_s := jx_obj_get_i64(targs, "timeout", 60)
+                if to_s < 1 { to_s = 1 }
+                if to_s > 150 { to_s = 150 }
                 mut max_out := jx_obj_get_i64(targs, "max_output", 24000)
                 if max_out < 1000 { max_out = 1000 }
                 if max_out > 100000 { max_out = 100000 }
                 ops_raw := jx_obj_get_raw(targs, "ops")
-                nx := nx_exec(mut hub, last_cwd, ops_raw, max_out)
+                nx := nx_exec(mut hub, last_cwd, ops_raw, max_out, to_s)
                 px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(nx.text, not nx.ok_all, max_out)))
             } else if str_eq(tname, "py_reset") {
                 px_proc_close(api, mut worker)
@@ -286,23 +291,49 @@ fn main() -> i32 {
                     continue
                 }
                 if str_len(req_cwd) > 0 { last_cwd = req_cwd }
+                if not fs_is_dir(last_cwd) { last_cwd = sys_cwd() }
 
                 mut to_s := jx_obj_get_i64(targs, "timeout", 60)
                 if to_s < 1 { to_s = 1 }
-                if to_s > 600 { to_s = 600 }
+                if to_s > 150 { to_s = 150 }
                 mut max_out := jx_obj_get_i64(targs, "max_output", 24000)
                 if max_out < 1000 { max_out = 1000 }
                 if max_out > 100000 { max_out = 100000 }
 
-                if not px_proc_is_alive(api, mut worker) {
+                // Drain any unexpected stale output before sending a new request; respawn on desync or exit
+                mut need_spawn := not px_proc_is_alive(api, mut worker)
+                if not need_spawn {
+                    while true {
+                        dpk := px_proc_pump_nb(api, mut worker)
+                        if dpk <= 0 {
+                            if dpk == -1 { need_spawn = true }
+                            break
+                        }
+                    }
+                    if worker.read_buf.len > 0 { need_spawn = true }
+                }
+                if need_spawn {
                     px_proc_close(api, mut worker)
                     db_free(move worker.read_buf)
                     worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
                 }
 
-                mut wreq := db_new(str_len(code) * 2 + 128)
+                py_req_seq += 1
+                req_id := py_req_seq
+                mut wreq := db_new(if str_len(code) > 32768 { 512 } else { str_len(code) * 2 + 128 })
                 db_push_byte(mut wreq, 123)
-                jx_kv_str(mut wreq, "code", code)
+                jx_kv_i64(mut wreq, "id", req_id)
+                mut spill_ok := false
+                if str_len(code) > 32768 {
+                    tmp_env := px_env_get(api, "TEMP")
+                    tmp_dir := if str_len(tmp_env) > 0 and fs_is_dir(tmp_env) { tmp_env } else { base_dir }
+                    tmp_path := path_join(tmp_dir, f"cm_py_{clock_ns()}_{req_id}.py")
+                    if fs_atomic_write(tmp_path, code) {
+                        jx_kv_str(mut wreq, "code_file", tmp_path)
+                        spill_ok = true
+                    }
+                }
+                if not spill_ok { jx_kv_str(mut wreq, "code", code) }
                 if str_len(req_cwd) > 0 { jx_kv_str(mut wreq, "cwd", req_cwd) }
                 db_push_byte(mut wreq, 125)
                 sent := px_proc_write_line(api, worker, db_take_str(move wreq))
@@ -321,17 +352,23 @@ fn main() -> i32 {
 
                 while true {
                     pk := px_proc_pump_nb(api, mut worker)
-                    if px_proc_pop_line(mut worker, mut w_line) {
-                        got_line = true
-                        break
+                    while px_proc_pop_line(mut worker, mut w_line) {
+                        rid_got := jx_obj_get_i64(db_to_str(w_line), "id", -1)
+                        if rid_got == req_id {
+                            got_line = true
+                            break
+                        }
                     }
+                    if got_line { break }
                     if pk == -1 or not px_proc_is_alive(api, mut worker) {
                         _ := px_proc_pump_nb(api, mut worker)
-                        if px_proc_pop_line(mut worker, mut w_line) {
-                            got_line = true
-                        } else {
-                            worker_died = true
+                        while px_proc_pop_line(mut worker, mut w_line) {
+                            if jx_obj_get_i64(db_to_str(w_line), "id", -1) == req_id {
+                                got_line = true
+                                break
+                            }
                         }
+                        if not got_line { worker_died = true }
                         break
                     }
                     if clock_ns() >= t_deadline {

@@ -16,8 +16,20 @@ from toolkit import bg, build_toolkit
 if "" not in sys.path:
     sys.path.insert(0, "")
 
-sys.stdout.reconfigure(encoding="utf-8", newline="\n")
 sys.stdin.reconfigure(encoding="utf-8")
+
+# Isolate the JSON-RPC stdout pipe on a private duplicated FD and redirect raw OS fd 1
+# to devnull so stray writes from C extensions, DLLs, or subprocesses can never desync
+# or deadlock the parent<->worker protocol stream.
+_PROTO_FD = os.dup(1)
+_PROTO_OUT = os.fdopen(_PROTO_FD, "w", encoding="utf-8", newline="\n")
+try:
+    _DEVNULL_FD = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(_DEVNULL_FD, 1)
+    os.close(_DEVNULL_FD)
+except OSError:
+    pass
+sys.stdout.reconfigure(encoding="utf-8", newline="\n")
 
 _BRIDGE_PORT = os.environ.pop("CODE_MODE_BRIDGE_PORT", "")
 _BRIDGE_TOKEN = os.environ.pop("CODE_MODE_BRIDGE_TOKEN", "")
@@ -98,23 +110,54 @@ def execute(code, cwd=None):
     }
 
 
+def _send_proto(payload):
+    _PROTO_OUT.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    _PROTO_OUT.flush()
+
+
 def main():
     try:
-        for raw in sys.stdin:
+        while True:
+            raw = sys.stdin.readline()
+            if not raw:
+                break
             raw = raw.strip()
             if not raw:
                 continue
             try:
                 request = json.loads(raw)
             except ValueError:
-                sys.stdout.write(json.dumps({"ok": False, "error": "Invalid JSON"}, ensure_ascii=False) + "\n")
-                sys.stdout.flush()
+                _send_proto({"ok": False, "error": "Invalid JSON"})
                 continue
-            result = execute(request.get("code") or "", request.get("cwd") or None)
-            sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            req_id = request.get("id")
+            code_file = request.get("code_file")
+            if code_file:
+                try:
+                    with open(code_file, "r", encoding="utf-8") as fh:
+                        code = fh.read()
+                except OSError as exc:
+                    resp = {"ok": False, "error": f"Failed to read code_file: {exc}"}
+                    if req_id is not None:
+                        resp["id"] = req_id
+                    _send_proto(resp)
+                    continue
+                finally:
+                    try:
+                        os.unlink(code_file)
+                    except OSError:
+                        pass
+            else:
+                code = request.get("code") or ""
+            result = execute(code, request.get("cwd") or None)
+            if req_id is not None:
+                result["id"] = req_id
+            _send_proto(result)
     finally:
         bg.kill()
+        try:
+            _PROTO_OUT.close()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

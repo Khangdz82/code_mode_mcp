@@ -1,0 +1,326 @@
+// Zero-Contention Persistent Multi-Core Fork-Join Worker Pool (`src_ax/par_pool.ax`).
+// Uses OS Win32 SRWLOCK + CONDITION_VARIABLE + CreateThread (`std::threading`) with:
+//   - Lazy initialization (0 threads spawned until first parallel task)
+//   - Lock-free atomic work stealing (`atomic_add_i64`) — 0 mutex ops per item
+//   - Dedicated per-worker persistent Win32/file/regex scratch blocks (0 shared mutable buffers)
+//   - Atomic re-entrancy guard (`in_use`) — 100% deadlock-free even on nested calls!
+
+use std::ffi
+use std::os
+use std::threading
+use src_ax::proc
+
+// Per-worker persistent scratch block (`WfScratch` flat layout = 128 bytes):
+//   [0] = av (64B)
+//   [1] = box1 (16B)
+//   [2] = box2 (16B)
+//   [3] = fdata (640B)
+//   [4] = wbuf (8192B)
+//   [5] = nbuf (4096B)
+//   [6] = fuel_box (16B)
+//   [7] = file_buf (lazy growable aligned buffer, starts 512KB)
+//   [8] = file_cap
+fn wf_scratch_new() -> i64 {
+    unsafe {
+        s := mem_alloc_aligned(128)
+        if s == 0 { return 0 }
+        ptr_write_i64(s, 0, mem_alloc_aligned(64))
+        ptr_write_i64(s, 1, mem_alloc_aligned(16))
+        ptr_write_i64(s, 2, mem_alloc_aligned(16))
+        ptr_write_i64(s, 3, mem_alloc_aligned(640))
+        ptr_write_i64(s, 4, mem_alloc_aligned(8192))
+        ptr_write_i64(s, 5, mem_alloc_aligned(4096))
+        ptr_write_i64(s, 6, mem_alloc_aligned(16))
+        ptr_write_i64(s, 7, 0)
+        ptr_write_i64(s, 8, 0)
+        return s
+    }
+}
+
+unsafe fn wf_scratch_ensure_fbuf(sc: i64, need: i64) -> i64 {
+    cur_p := ptr_read_i64(sc, 7)
+    cur_c := ptr_read_i64(sc, 8)
+    if cur_p != 0 and cur_c >= need { return cur_p }
+    mut ncap := if cur_c < 65536 { 65536 } else { cur_c * 2 }
+    while ncap < need + 4096 { ncap = ncap * 2 }
+    np := mem_alloc_aligned(ncap)
+    if np == 0 { return 0 }
+    if cur_p != 0 { mem_free_aligned(cur_p) }
+    ptr_write_i64(sc, 7, np)
+    ptr_write_i64(sc, 8, ncap)
+    return np
+}
+
+// Grow `file_buf` while preserving first `keep_len` bytes.
+unsafe fn wf_scratch_grow_fbuf(sc: i64, keep_len: i64, need: i64) -> i64 {
+    cur_p := ptr_read_i64(sc, 7)
+    cur_c := ptr_read_i64(sc, 8)
+    if cur_p != 0 and cur_c >= need { return cur_p }
+    mut ncap := if cur_c < 65536 { 65536 } else { cur_c * 2 }
+    while ncap < need + 4096 { ncap = ncap * 2 }
+    np := mem_alloc_aligned(ncap)
+    if np == 0 { return 0 }
+    if cur_p != 0 {
+        if keep_len > 0 { mem_copy(np, cur_p, keep_len) }
+        mem_free_aligned(cur_p)
+    }
+    ptr_write_i64(sc, 7, np)
+    ptr_write_i64(sc, 8, ncap)
+    return np
+}
+
+// Main-thread reusable scratch lazily stored in `api.ff_fbuf_meta[4]` (or fallback alloc).
+// Wait: let's store main-thread scratch right in `api.ff_fbuf_meta`:
+//   meta[0]=main_scratch_ptr, meta[3]=pool_ptr
+fn wf_main_scratch(api: PxApi) -> i64 {
+    unsafe {
+        if api.ff_fbuf_meta == 0 { return wf_scratch_new() }
+        cur := ptr_read_i64(api.ff_fbuf_meta, 0)
+        if cur != 0 { return cur }
+        sc := wf_scratch_new()
+        ptr_write_i64(api.ff_fbuf_meta, 0, sc)
+        return sc
+    }
+}
+
+// Pool state (`PState`, 512 bytes aligned):
+//   [0]  = epoch
+//   [1]  = fn_ptr (`fn(warg: i64) -> i64` where warg=[st, wid, scratch, job_ctx])
+//   [2]  = job_ctx
+//   [3]  = n_items
+//   [4]  = next_item (atomic work-stealing cursor)
+//   [5]  = active_workers (atomic counter of background workers still busy)
+//   [6]  = shutdown
+//   [7]  = num_workers (total including main thread wid=0; background = num_workers - 1)
+//   [8]  = in_use (atomic 0/1 re-entrancy guard)
+//   [9]  = wargs_ptr (array of `num_workers` pointers, each 32B: [0]=st, [1]=wid, [2]=scratch, [3]=job_ctx)
+//   [10] = fn_mu_lock
+//   [11] = fn_mu_unlock
+//   [12] = fn_cv_wait
+//   [13] = fn_cv_signal
+//   [14] = fn_cv_broadcast
+//   [16..23] = SRWLOCK (64B)
+//   [24..31] = cv_start CONDITION_VARIABLE (64B)
+//   [32..39] = cv_done CONDITION_VARIABLE (64B)
+
+fn _par_worker_entry(warg: i64) -> i64 {
+    unsafe {
+        st := ptr_read_i64(warg, 0)
+        mu_p := st + 128
+        cvs_p := st + 192
+        cvd_p := st + 256
+        f_lock := ptr_read_i64(st, 10)
+        f_unlock := ptr_read_i64(st, 11)
+        f_wait := ptr_read_i64(st, 12)
+        f_sig := ptr_read_i64(st, 13)
+
+        mut last_ep := 0
+        while true {
+            _ := ffi_call1(f_lock, mu_p)
+            while atomic_load_i64(st, 0) == last_ep and atomic_load_i64(st, 6) == 0 {
+                _ := ffi_call4(f_wait, cvs_p, mu_p, 0xFFFFFFFF, 0)
+            }
+            if atomic_load_i64(st, 6) != 0 {
+                _ := ffi_call1(f_unlock, mu_p)
+                break
+            }
+            ep := atomic_load_i64(st, 0)
+            fp := ptr_read_i64(st, 1)
+            jctx := ptr_read_i64(st, 2)
+            _ := ffi_call1(f_unlock, mu_p)
+
+            last_ep = ep
+            ptr_write_i64(warg, 3, jctx)
+            if fp != 0 {
+                _ := fn_call1(fp, warg)
+            }
+
+            // Decrement active_workers; if last background worker, wake main thread
+            prev := atomic_add_i64(st, 5, -1)
+            if prev == 1 {
+                _ := ffi_call1(f_lock, mu_p)
+                _ := ffi_call1(f_sig, cvd_p)
+                _ := ffi_call1(f_unlock, mu_p)
+            }
+        }
+        return 0
+    }
+}
+
+fn _par_pool_create() -> i64 {
+    tapi := thread_init() or return 0
+    if not tapi.is_win { return 0 }
+    mut nw := thread_cpu_count() / 2
+    if nw < 2 { nw = thread_cpu_count() }
+    if nw < 2 { return 0 }
+    if nw > 4 { nw = 4 }
+
+    unsafe {
+        st := mem_alloc_aligned(512)
+        if st == 0 { return 0 }
+        mem_set(st, 0, 512)
+        ptr_write_i64(st, 7, nw)
+        ptr_write_i64(st, 10, tapi.fn_mu_lock)
+        ptr_write_i64(st, 11, tapi.fn_mu_unlock)
+        ptr_write_i64(st, 12, tapi.fn_cv_wait)
+        ptr_write_i64(st, 13, tapi.fn_cv_signal)
+        ptr_write_i64(st, 14, tapi.fn_cv_broadcast)
+
+        mu_p := st + 128
+        cvs_p := st + 192
+        cvd_p := st + 256
+        if tapi.fn_mu_init != 0 { _ := ffi_call1(tapi.fn_mu_init, mu_p) }
+        if tapi.fn_cv_init != 0 {
+            _ := ffi_call1(tapi.fn_cv_init, cvs_p)
+            _ := ffi_call1(tapi.fn_cv_init, cvd_p)
+        }
+
+        wargs := mem_alloc_aligned(nw * 8 + 16)
+        ptr_write_i64(st, 9, wargs)
+
+        // Worker 0 = main thread placeholder (scratch injected per call)
+        wa0 := mem_alloc_aligned(32)
+        ptr_write_i64(wa0, 0, st)
+        ptr_write_i64(wa0, 1, 0)
+        ptr_write_i64(wa0, 2, 0)
+        ptr_write_i64(wa0, 3, 0)
+        ptr_write_i64(wargs, 0, wa0)
+
+        entry_fp := fn_addr(_par_worker_entry)
+        mut spawned := 1
+        mut wid := 1
+        while wid < nw {
+            wa := mem_alloc_aligned(32)
+            sc := wf_scratch_new()
+            ptr_write_i64(wa, 0, st)
+            ptr_write_i64(wa, 1, wid)
+            ptr_write_i64(wa, 2, sc)
+            ptr_write_i64(wa, 3, 0)
+            ptr_write_i64(wargs, wid, wa)
+            th := thread_spawn(entry_fp, wa) or Thread(handle = 0, ctx = 0, tid = 0, joined = 1, api = tapi)
+            if th.joined == 0 {
+                spawned += 1
+            } else {
+                break
+            }
+            wid += 1
+        }
+        ptr_write_i64(st, 7, spawned)
+        return st
+    }
+}
+
+fn par_get_pool(api: PxApi) -> i64 {
+    unsafe {
+        if api.ff_fbuf_meta == 0 { return 0 }
+        cur := atomic_load_i64(api.ff_fbuf_meta, 3)
+        if cur > 0 { return cur }
+        if cur == -1 { return 0 }
+        p := _par_pool_create()
+        atomic_store_rel_i64(api.ff_fbuf_meta, 3, if p != 0 { p } else { -1 })
+        return p
+    }
+}
+
+// Helper called inside worker callbacks: atomically claim next item index in `[0, n_items)`.
+@no_alloc
+unsafe fn par_claim_item(warg: i64) -> i64 {
+    st := ptr_read_i64(warg, 0)
+    n := ptr_read_i64(st, 3)
+    idx := atomic_add_i64(st, 4, 1)
+    return if idx < n { idx } else { -1 }
+}
+
+// Execute `worker_fn(warg)` in parallel across up to `min(num_workers, n_items)` cores (including main thread).
+// Returns `true` if executed in parallel; returns `false` if pool unavailable or already in use (caller runs sequentially!).
+fn par_dispatch(api: PxApi, main_sc: i64, worker_fn: i64, job_ctx: i64, n_items: i64) -> bool {
+    if n_items <= 1 { return false }
+    st := par_get_pool(api)
+    if st == 0 { return false }
+    unsafe {
+        nw := ptr_read_i64(st, 7)
+        if nw <= 1 { return false }
+        // Atomic re-entrancy guard: if pool is busy (nested parallel call), caller runs cleanly on its own thread!
+        if atomic_cas_i64(st, 8, 0, 1) != 0 { return false }
+
+        mu_p := st + 128
+        cvs_p := st + 192
+        cvd_p := st + 256
+        f_lock := ptr_read_i64(st, 10)
+        f_unlock := ptr_read_i64(st, 11)
+        f_wait := ptr_read_i64(st, 12)
+        f_bcast := ptr_read_i64(st, 14)
+
+        wargs := ptr_read_i64(st, 9)
+        wa0 := ptr_read_i64(wargs, 0)
+        ptr_write_i64(wa0, 2, main_sc)
+        ptr_write_i64(wa0, 3, job_ctx)
+
+        bg_workers := nw - 1
+        _ := ffi_call1(f_lock, mu_p)
+        ptr_write_i64(st, 1, worker_fn)
+        ptr_write_i64(st, 2, job_ctx)
+        ptr_write_i64(st, 3, n_items)
+        atomic_store_i64(st, 4, 0)
+        atomic_store_i64(st, 5, bg_workers)
+        atomic_store_rel_i64(st, 0, atomic_load_i64(st, 0) + 1)
+        _ := ffi_call1(f_bcast, cvs_p)
+        _ := ffi_call1(f_unlock, mu_p)
+
+        // Main thread participates as worker 0 immediately!
+        _ := fn_call1(worker_fn, wa0)
+
+        // Spin ~40us before sleeping on kernel CV so fast sub-ms jobs never pay OS wakeup latency
+        mut spins := 0
+        while atomic_load_i64(st, 5) > 0 and spins < 4096 {
+            cpu_pause()
+            spins += 1
+        }
+        if atomic_load_i64(st, 5) > 0 {
+            _ := ffi_call1(f_lock, mu_p)
+            while atomic_load_i64(st, 5) > 0 {
+                _ := ffi_call4(f_wait, cvd_p, mu_p, 0xFFFFFFFF, 0)
+            }
+            _ := ffi_call1(f_unlock, mu_p)
+        }
+
+        atomic_store_rel_i64(st, 8, 0)
+        return true
+    }
+}
+
+fn _test_par_sq_worker(warg: i64) -> i64 {
+    unsafe {
+        out_arr := ptr_read_i64(warg, 3)
+        while true {
+            idx := par_claim_item(warg)
+            if idx < 0 { break }
+            ptr_write_i64(out_arr, idx, idx * idx + 1)
+        }
+        return 0
+    }
+}
+
+@test
+fn test_par_pool_fork_join() {
+    api := px_init()
+    sc := wf_main_scratch(api)
+    n := 256
+    unsafe {
+        out := mem_alloc_aligned(n * 8)
+        mem_set(out, 0, n * 8)
+        ok_p := par_dispatch(api, sc, fn_addr(_test_par_sq_worker), out, n)
+        assert(ok_p)
+        mut i := 0
+        while i < n {
+            assert(ptr_read_i64(out, i) == i * i + 1)
+            i += 1
+        }
+        // Run a second epoch to confirm persistent reuse
+        mem_set(out, 0, n * 8)
+        ok_p2 := par_dispatch(api, sc, fn_addr(_test_par_sq_worker), out, n)
+        assert(ok_p2)
+        assert(ptr_read_i64(out, 255) == 255 * 255 + 1)
+        mem_free_aligned(out)
+    }
+}

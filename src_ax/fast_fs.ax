@@ -1,20 +1,24 @@
-// Unified Native Win32 UTF-16 + AVX2 Filesystem, Glob, Grep & Symbol Extractor (`src_ax/fast_fs.ax`).
-// Reuses a single scratch buffer across all visited files -> 2-3x faster than std::agent_toolkit + 0 per-file allocs.
+// Unified Native Win32 UTF-16 + AVX2 + Multi-Core Filesystem, Glob, Grep, Reader & Symbol Extractor (`src_ax/fast_fs.ax`).
+// Combines:
+//   - Cached Win32 FindFirstFileExW (FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH) & WIN32_FIND_DATAW size filtering
+//   - Persistent per-worker scratch buffers (0 per-call 4MB VirtualAlloc churn)
+//   - Ripgrep-grade 5-tier AVX2 regex planner + rare-byte multi-literal SIMD + zero-alloc raw-pointer VM (`src_ax::fast_rx`)
+//   - Chunked lock-free multi-core directory grep & symbol extraction (`src_ax::par_pool`) with 100% deterministic ordering
+//   - Streaming AVX2 `ff_head_tail` & zero-per-line-alloc `ff_read_slice`
 
 use std::ffi
 use std::str
 use std::ds
 use std::path
+use std::fs
 use std::glob
 use std::regex
+use std::shutil
+use std::difflib
 use src_ax::jsonx
 use src_ax::proc
-
-@no_alloc
-fn _ff_lower(b: i64) -> i64 {
-    if b >= 65 and b <= 90 { return b + 32 }
-    return b
-}
+use src_ax::fast_rx
+use src_ax::par_pool
 
 unsafe fn _ff_eq_lit(p: i64, n: i64, s: str) -> bool {
     if n != str_len(s) { return false }
@@ -51,6 +55,10 @@ unsafe fn _ff_is_ignored_dir(name_p: i64, name_len: i64) -> bool {
     return false
 }
 
+fn _ff_is_ignored_dir_str(name: str) -> bool {
+    unsafe { return _ff_is_ignored_dir(name as i64, str_len(name)) }
+}
+
 unsafe fn _ff_has_nul_avx2(buf: i64, n: i64) -> bool {
     limit := if n > 4096 { 4096 } else { n }
     mut i := 0
@@ -65,110 +73,110 @@ unsafe fn _ff_has_nul_avx2(buf: i64, n: i64) -> bool {
     return false
 }
 
-unsafe fn _ff_find_byte_avx2(buf: i64, n: i64, start: i64, target: i64) -> i64 {
-    if start >= n { return -1 }
-    if n - start >= 32 {
-        r := simd_find_byte(buf + start, n - start, target & 255)
-        return if r < 0 { -1 } else { start + r }
-    }
-    mut i := start
-    t := target & 255
-    while i < n {
-        if ptr_read_u8(buf, i) == t { return i }
-        i += 1
-    }
-    return -1
+struct FfGlobPlan {
+    norm_pat: str
+    sub_prefix: str
+    top_only: bool
+    simple_all: bool
+    ext_s: str
+    inc_hidden: bool
+    impossible: bool
 }
 
-unsafe fn _ff_find_substr_avx2(buf: i64, blen: i64, start: i64, pat: i64, plen: i64, icase: bool) -> i64 {
-    if plen <= 0 or start + plen > blen { return -1 }
-    p0_raw := ptr_read_u8(pat, 0)
-    if plen == 1 and not icase {
-        return _ff_find_byte_avx2(buf, blen, start, p0_raw)
-    }
-    limit := blen - plen
-    mut i := start
-    if not icase {
-        plast := ptr_read_u8(pat, plen - 1)
-        limit1 := limit + 1
-        while i + 32 <= limit1 {
-            m1 := simd_eq_mask32(buf + i, p0_raw)
-            if m1 != 0 {
-                m2 := simd_eq_mask32(buf + i + plen - 1, plast)
-                mut m := m1 & m2
-                while m != 0 {
-                    cand := i + ctz64(m)
-                    mut j := 1
-                    while j + 1 < plen and ptr_read_u8(buf, cand + j) == ptr_read_u8(pat, j) { j += 1 }
-                    if j + 1 >= plen { return cand }
-                    m = m & (m - 1)
-                }
-            }
-            i += 32
-        }
-        while i <= limit {
-            if ptr_read_u8(buf, i) == p0_raw and ptr_read_u8(buf, i + plen - 1) == plast {
-                mut j := 1
-                while j + 1 < plen and ptr_read_u8(buf, i + j) == ptr_read_u8(pat, j) { j += 1 }
-                if j + 1 >= plen { return i }
-            }
-            i += 1
-        }
-    } else {
-        p0 := _ff_lower(p0_raw)
-        while i <= limit {
-            if _ff_lower(ptr_read_u8(buf, i)) == p0 {
-                mut j := 1
-                while j < plen {
-                    if _ff_lower(ptr_read_u8(buf, i + j)) != _ff_lower(ptr_read_u8(pat, j)) { break }
-                    j += 1
-                }
-                if j == plen { return i }
-            }
-            i += 1
-        }
-    }
-    return -1
+fn _ff_has_glob_meta(s: str) -> bool {
+    return str_find_byte(s, 42, 0) >= 0 or str_find_byte(s, 63, 0) >= 0 or str_find_byte(s, 91, 0) >= 0
 }
 
-fn _ff_is_literal_pat(pat: str, use_regex: bool) -> bool {
-    n := str_len(pat)
-    if n == 0 { return false }
-    if not use_regex { return true }
-    mut i := 0
-    while i < n {
-        b := str_byte(pat, i)
-        if b == 92 or b == 46 or b == 94 or b == 36 or b == 42 or b == 43 or b == 63 or b == 123 or b == 125 or b == 91 or b == 93 or b == 124 or b == 40 or b == 41 {
-            return false
-        }
-        i += 1
-    }
-    return true
-}
+// 100% POSIX-accurate glob planner:
+//   - Distinguishes top-level `*.ext` / `*` (NEVER recurses!) vs recursive `**/*.ext` / `**/*`
+//   - Extracts maximal literal directory prefix (`src/sub/**/*.py` -> starts directly in `root\src\sub`)
+//   - Extracts safe trailing extension prefilter for any pattern ending in `*.ext`
+fn _ff_glob_plan(raw_pat: str, include_hidden: bool) -> FfGlobPlan {
+    mut norm := if str_find_byte(raw_pat, 92, 0) >= 0 { str_replace(raw_pat, "\\", "/") } else { raw_pat }
+    while str_starts_with(norm, "./") { norm = str_slice(norm, 2, str_len(norm)) }
+    while str_len(norm) > 0 and str_byte(norm, 0) == 47 { norm = str_slice(norm, 1, str_len(norm)) }
+    norm = "" + norm
 
-// Parse simple ext filter (`**/*.ext` or `*.ext`) -> `(is_simple, ext_suffix)`
-fn _ff_ext_hint(pat: str) -> (bool, str) {
-    n := str_len(pat)
-    if n == 0 or str_eq(pat, "*") or str_eq(pat, "**/*") { return (true, "") }
-    mut norm := pat
-    if str_starts_with(norm, "./") { norm = str_slice(norm, 2, str_len(norm)) }
-    if str_starts_with(norm, "**/") {
-        rest := str_slice(norm, 3, str_len(norm))
-        if str_starts_with(rest, "*.") and str_find_byte(rest, 47, 0) < 0 {
-            ext := str_slice(rest, 1, str_len(rest))
-            if str_find_byte(ext, 42, 0) < 0 and str_find_byte(ext, 63, 0) < 0 and str_find_byte(ext, 91, 0) < 0 {
-                return (true, ext)
+    inc_h := include_hidden or (str_len(norm) > 0 and str_byte(norm, 0) == 46)
+    if str_len(norm) == 0 or str_eq(norm, "**/*") or str_eq(norm, "**") {
+        return FfGlobPlan(norm_pat = "**/*", sub_prefix = "", top_only = false, simple_all = true, ext_s = "", inc_hidden = inc_h, impossible = false)
+    }
+
+    // Extract literal directory prefix before first wildcard/final segment
+    mut sub_db := db_new(64)
+    mut pos := 0
+    n := str_len(norm)
+    while pos < n {
+        sl := str_find_byte(norm, 47, pos)
+        if sl < 0 { break }
+        seg := str_slice(norm, pos, sl)
+        if str_len(seg) == 0 {
+            pos = sl + 1
+            continue
+        }
+        if str_eq(seg, ".") or str_eq(seg, "..") or _ff_has_glob_meta(seg) { break }
+        if _ff_is_ignored_dir_str(seg) or (not inc_h and str_byte(seg, 0) == 46) {
+            db_free(move sub_db)
+            return FfGlobPlan(norm_pat = norm, sub_prefix = "", top_only = true, simple_all = false, ext_s = "", inc_hidden = inc_h, impossible = true)
+        }
+        if sub_db.len > 0 { db_push_byte(mut sub_db, 47) }
+        db_push_str(mut sub_db, seg)
+        pos = sl + 1
+        while pos < n and str_byte(norm, pos) == 47 { pos += 1 }
+    }
+    sub_pref := db_take_str(move sub_db)
+    rest := "" + str_slice(norm, pos, n)
+
+    if str_len(rest) == 0 {
+        return FfGlobPlan(norm_pat = norm, sub_prefix = sub_pref, top_only = true, simple_all = false, ext_s = "", inc_hidden = inc_h, impossible = false)
+    }
+
+    if str_find_byte(rest, 47, 0) < 0 {
+        // Single segment remaining: NEVER recurse unless `**`!
+        if str_eq(rest, "**") {
+            return FfGlobPlan(norm_pat = norm, sub_prefix = sub_pref, top_only = false, simple_all = true, ext_s = "", inc_hidden = inc_h, impossible = false)
+        }
+        if str_eq(rest, "*") {
+            return FfGlobPlan(norm_pat = norm, sub_prefix = sub_pref, top_only = true, simple_all = true, ext_s = "", inc_hidden = inc_h, impossible = false)
+        }
+        if str_starts_with(rest, "*.") {
+            cand_ext := "" + str_slice(rest, 1, str_len(rest))
+            if not _ff_has_glob_meta(cand_ext) {
+                return FfGlobPlan(norm_pat = norm, sub_prefix = sub_pref, top_only = true, simple_all = true, ext_s = cand_ext, inc_hidden = inc_h, impossible = false)
             }
         }
-        return (false, "")
+        return FfGlobPlan(norm_pat = norm, sub_prefix = sub_pref, top_only = true, simple_all = false, ext_s = "", inc_hidden = inc_h, impossible = false)
     }
-    if str_starts_with(norm, "*.") and str_find_byte(norm, 47, 0) < 0 {
-        ext := str_slice(norm, 1, str_len(norm))
-        if str_find_byte(ext, 42, 0) < 0 and str_find_byte(ext, 63, 0) < 0 and str_find_byte(ext, 91, 0) < 0 {
-            return (true, ext)
+
+    // Multi-segment `rest`
+    if str_eq(rest, "**/*") {
+        return FfGlobPlan(norm_pat = norm, sub_prefix = sub_pref, top_only = false, simple_all = true, ext_s = "", inc_hidden = inc_h, impossible = false)
+    }
+    if str_starts_with(rest, "**/*.") {
+        tail_part := str_slice(rest, 5, str_len(rest))
+        if str_find_byte(tail_part, 47, 0) < 0 and not _ff_has_glob_meta(tail_part) {
+            ext_v := "" + str_slice(rest, 4, str_len(rest))
+            return FfGlobPlan(norm_pat = norm, sub_prefix = sub_pref, top_only = false, simple_all = true, ext_s = ext_v, inc_hidden = inc_h, impossible = false)
         }
     }
-    return (false, "")
+
+    // General multi-segment pattern: still extract safe trailing extension hint if last segment is `*.ext`
+    mut last_sl := -1
+    mut ri := 0
+    rn := str_len(rest)
+    while ri < rn {
+        if str_byte(rest, ri) == 47 { last_sl = ri }
+        ri += 1
+    }
+    mut hint_ext := ""
+    if last_sl >= 0 and last_sl + 1 < rn {
+        last_seg := str_slice(rest, last_sl + 1, rn)
+        if str_starts_with(last_seg, "*.") {
+            ce := "" + str_slice(last_seg, 1, str_len(last_seg))
+            if not _ff_has_glob_meta(ce) { hint_ext = ce }
+        }
+    }
+    return FfGlobPlan(norm_pat = norm, sub_prefix = sub_pref, top_only = false, simple_all = false, ext_s = hint_ext, inc_hidden = inc_h, impossible = false)
 }
 
 unsafe fn _ff_to_wide(f_mb: i64, av: i64, s: str, out_w: i64, max_w: i64) -> i64 {
@@ -177,6 +185,20 @@ unsafe fn _ff_to_wide(f_mb: i64, av: i64, s: str, out_w: i64, max_w: i64) -> i64
     ptr_write_i64(av, 0, 65001)
     ptr_write_i64(av, 1, 0)
     ptr_write_i64(av, 2, s as i64)
+    ptr_write_i64(av, 3, n)
+    ptr_write_i64(av, 4, out_w)
+    ptr_write_i64(av, 5, max_w - 1)
+    wn := c_call_v(f_mb, 6, av) & 0xFFFFFFFF
+    ptr_write_u8(out_w, wn * 2, 0)
+    ptr_write_u8(out_w, wn * 2 + 1, 0)
+    return wn
+}
+
+unsafe fn _ff_to_wide_raw(f_mb: i64, av: i64, s_ptr: i64, n: i64, out_w: i64, max_w: i64) -> i64 {
+    if n <= 0 { ptr_write_u8(out_w, 0, 0); ptr_write_u8(out_w, 1, 0); return 0 }
+    ptr_write_i64(av, 0, 65001)
+    ptr_write_i64(av, 1, 0)
+    ptr_write_i64(av, 2, s_ptr)
     ptr_write_i64(av, 3, n)
     ptr_write_i64(av, 4, out_w)
     ptr_write_i64(av, 5, max_w - 1)
@@ -201,6 +223,102 @@ unsafe fn _ff_from_wide(f_wc: i64, av: i64, w_ptr: i64, out_u8: i64, max_b: i64)
     return 0
 }
 
+// Fast Win32 FindFirstFileExW (FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH) with FindFirstFileW fallback
+unsafe fn _ff_find_first(api: PxApi, av: i64, wbuf: i64, fdata: i64) -> i64 {
+    if api.f_ffex != 0 {
+        ptr_write_i64(av, 0, wbuf)
+        ptr_write_i64(av, 1, 1) // FindExInfoBasic
+        ptr_write_i64(av, 2, fdata)
+        ptr_write_i64(av, 3, 0) // FindExSearchNameMatch
+        ptr_write_i64(av, 4, 0)
+        ptr_write_i64(av, 5, 2) // FIND_FIRST_EX_LARGE_FETCH
+        hf := c_call_v(api.f_ffex, 6, av)
+        if hf != -1 and hf != 0xFFFFFFFFFFFFFFFF { return hf }
+    }
+    ptr_write_i64(av, 0, wbuf)
+    ptr_write_i64(av, 1, fdata)
+    return c_call_v(api.f_ff, 2, av)
+}
+
+unsafe fn _ff_open_ro_raw(api: PxApi, av: i64, wbuf: i64, path_ptr: i64, path_len: i64) -> i64 {
+    _ := _ff_to_wide_raw(api.f_mb, av, path_ptr, path_len, wbuf, 4096)
+    ptr_write_i64(av, 0, wbuf)
+    ptr_write_i64(av, 1, 0x80000000) // GENERIC_READ
+    ptr_write_i64(av, 2, 7)          // FILE_SHARE_READ|WRITE|DELETE
+    ptr_write_i64(av, 3, 0)
+    ptr_write_i64(av, 4, 3)          // OPEN_EXISTING
+    ptr_write_i64(av, 5, 0x08000000) // FILE_FLAG_SEQUENTIAL_SCAN
+    ptr_write_i64(av, 6, 0)
+    return c_call_v(api.f_cfw, 7, av)
+}
+
+// Read text (non-binary) file into `sc`'s persistent `file_buf`.
+// `known_sz >= 0` skips GetFileSizeEx syscall! Returns `(file_buf_ptr, bytes_read)` or `(0, 0)` if skipped/binary/err.
+unsafe fn _ff_read_text_into_sc(api: PxApi, sc: i64, path_ptr: i64, path_len: i64, known_sz: i64, max_bytes: i64) -> (i64, i64) {
+    if known_sz == 0 or known_sz > max_bytes { return (0, 0) }
+    av := ptr_read_i64(sc, 0)
+    fsize_box := ptr_read_i64(sc, 1)
+    nread_box := ptr_read_i64(sc, 2)
+    wbuf := ptr_read_i64(sc, 4)
+
+    hf := _ff_open_ro_raw(api, av, wbuf, path_ptr, path_len)
+    if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return (0, 0) }
+
+    mut fsz := known_sz
+    if fsz < 0 {
+        ptr_write_i64(fsize_box, 0, 0)
+        ptr_write_i64(av, 0, hf)
+        ptr_write_i64(av, 1, fsize_box)
+        ok_sz := (c_call_v(api.f_gs, 2, av) & 0xFFFFFFFF) != 0
+        fsz = if ok_sz { ptr_read_i64(fsize_box, 0) } else { -1 }
+    }
+
+    if fsz <= 0 or fsz > max_bytes {
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        return (0, 0)
+    }
+
+    first_req := if fsz <= 262144 { fsz } else { 4096 }
+    mut fbuf := wf_scratch_ensure_fbuf(sc, first_req + 64)
+    if fbuf == 0 {
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        return (0, 0)
+    }
+
+    ptr_write_i64(nread_box, 0, 0)
+    ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf); ptr_write_i64(av, 2, first_req)
+    ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+    ok_h := (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) != 0
+    hn := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+    if not ok_h or hn <= 0 or _ff_has_nul_avx2(fbuf, hn) {
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        return (0, 0)
+    }
+
+    mut total_nr := hn
+    if fsz > total_nr {
+        fbuf = wf_scratch_grow_fbuf(sc, total_nr, fsz + 64)
+        if fbuf == 0 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return (0, 0)
+        }
+        while total_nr < fsz {
+            rem := fsz - total_nr
+            req := if rem > 16777216 { 16777216 } else { rem }
+            ptr_write_i64(nread_box, 0, 0)
+            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf + total_nr); ptr_write_i64(av, 2, req)
+            ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+            if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+            nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+            if nr <= 0 { break }
+            total_nr += nr
+        }
+    }
+
+    ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+    return (fbuf, total_nr)
+}
+
 fn _ff_push_capped_line(mut out: DynBuf, line_ptr: i64, line_len: i64, max_line_chars: i64 = 280) {
     if line_len <= max_line_chars or max_line_chars <= 32 {
         db_push_raw(mut out, line_ptr, line_len)
@@ -212,32 +330,374 @@ fn _ff_push_capped_line(mut out: DynBuf, line_ptr: i64, line_len: i64, max_line_
     db_push_str(mut out, " chars]")
 }
 
-// Fast Win32 UTF-16 glob (returns newline-separated sorted relative POSIX paths)
-fn ff_glob(api: PxApi, root: str, pat: str, include_hidden: bool = false, limit: i64 = 500) -> str {
-    if limit <= 0 { return "" }
-    f_ff := ffi_sym(api.k32, "FindFirstFileW")
-    f_fn := ffi_sym(api.k32, "FindNextFileW")
-    f_fc := ffi_sym(api.k32, "FindClose")
-    if f_ff == 0 or f_fn == 0 or f_fc == 0 { return "" }
+fn _ff_emit_grep_line(mut out: DynBuf, rel_ptr: i64, rel_len: i64, sep_b: i64, lineno: i64, line_ptr: i64, line_len: i64) {
+    if out.len > 0 { db_push_byte(mut out, 10) }
+    db_push_raw(mut out, rel_ptr, rel_len)
+    db_push_byte(mut out, sep_b)
+    db_push_i64(mut out, lineno)
+    db_push_byte(mut out, sep_b)
+    db_push_byte(mut out, 32)
+    _ff_push_capped_line(mut out, line_ptr, line_len)
+}
 
-    mut pat_s := if str_len(pat) > 0 { pat } else { "**/*" }
-    mut inc_h := include_hidden
-    if str_byte(pat_s, 0) == 46 { inc_h = true }
-    (simple_ext, ext_s) := _ff_ext_hint(pat_s)
-    ext_len := str_len(ext_s)
+// Emit match line (+ optional before/after context lines directly from `file_buf` with ZERO svec line-splitting!).
+unsafe fn _ff_emit_match_ctx(mut out: DynBuf, fbuf: i64, total_nr: i64, rel_ptr: i64, rel_len: i64, lineno: i64, line_start: i64, line_end: i64, context: i64) {
+    if context <= 0 {
+        mut clean_end := line_end
+        if clean_end > line_start and ptr_read_u8(fbuf, clean_end - 1) == 13 { clean_end -= 1 }
+        _ff_emit_grep_line(mut out, rel_ptr, rel_len, 58, lineno, fbuf + line_start, clean_end - line_start)
+        return
+    }
+    // Walk backwards up to `context` lines
+    mut b_start := line_start
+    mut b_lno := lineno
+    mut rem_b := context
+    while rem_b > 0 and b_start > 0 {
+        prev_nl := rxp_rfind_nl_avx2(fbuf, 0, b_start - 1)
+        b_start = if prev_nl < 0 { 0 } else { prev_nl + 1 }
+        b_lno -= 1
+        rem_b -= 1
+    }
+    // Emit before lines + match line
+    mut cur_p := b_start
+    mut cur_lno := b_lno
+    while cur_lno <= lineno {
+        nl := rxp_find_byte_avx2(fbuf, total_nr, cur_p, 10)
+        le := if nl < 0 { total_nr } else { nl }
+        mut ce := le
+        if ce > cur_p and ptr_read_u8(fbuf, ce - 1) == 13 { ce -= 1 }
+        sep := if cur_lno == lineno { 58 } else { 45 } // ':' or '-'
+        _ff_emit_grep_line(mut out, rel_ptr, rel_len, sep, cur_lno, fbuf + cur_p, ce - cur_p)
+        cur_lno += 1
+        if le >= total_nr { cur_p = total_nr; break }
+        cur_p = le + 1
+    }
+    // Emit up to `context` after lines
+    mut rem_a := context
+    while rem_a > 0 and cur_p < total_nr {
+        nl := rxp_find_byte_avx2(fbuf, total_nr, cur_p, 10)
+        le := if nl < 0 { total_nr } else { nl }
+        mut ce := le
+        if ce > cur_p and ptr_read_u8(fbuf, ce - 1) == 13 { ce -= 1 }
+        _ff_emit_grep_line(mut out, rel_ptr, rel_len, 45, cur_lno, fbuf + cur_p, ce - cur_p)
+        cur_lno += 1
+        rem_a -= 1
+        if le >= total_nr { break }
+        cur_p = le + 1
+    }
+}
+
+// Core zero-alloc AVX2 buffer scanner for `ff_grep` (all 5 active tiers + exact `files_only` + exact `context`).
+// Uses read-only `RxPlanView` (zero managed fields -> 100% Perceus & thread-safe!).
+unsafe fn _ff_grep_scan_buf(
+    plan: RxPlanView,
+    fbuf: i64,
+    total_nr: i64,
+    rel_ptr: i64,
+    rel_len: i64,
+    context: i64,
+    max_hits: i64,
+    files_only: bool,
+    fuel_p: i64,
+    mut out: DynBuf
+) -> i64 {
+    if total_nr <= 0 or max_hits <= 0 or plan.mode == 6 or plan.mode == 0 { return 0 }
+
+    // Tier 1..4: AVX2 literal / anchored / multi-literal / required-literal prefilter!
+    if plan.mode >= 1 and plan.mode <= 4 {
+        if files_only {
+            if not plan.need_verify {
+                return if rxp_find_candidate_v(plan, fbuf, total_nr, 0) >= 0 { 1 } else { 0 }
+            }
+            mut search_pos := 0
+            while search_pos < total_nr {
+                mpos := rxp_find_candidate_v(plan, fbuf, total_nr, search_pos)
+                if mpos < 0 { return 0 }
+                prev_nl := rxp_rfind_nl_avx2(fbuf, search_pos, mpos)
+                ls := if prev_nl < 0 { search_pos } else { prev_nl + 1 }
+                nl_pos := rxp_find_byte_avx2(fbuf, total_nr, mpos, 10)
+                le := if nl_pos < 0 { total_nr } else { nl_pos }
+                mut ce := le
+                if ce > ls and ptr_read_u8(fbuf, ce - 1) == 13 { ce -= 1 }
+                if rxp_match_line_raw_ptr(plan.rx_code_p, plan.rx_clen, plan.rx_has_sa, plan.rx_ci, fbuf + ls, ce - ls, fuel_p) { return 1 }
+                if le >= total_nr { return 0 }
+                search_pos = le + 1
+            }
+            return 0
+        }
+
+        mut hits := 0
+        mut scan_i := 0
+        mut lineno := 1
+        mut line_start := 0
+        mut search_pos := 0
+        while search_pos < total_nr and hits < max_hits {
+            mpos := rxp_find_candidate_v(plan, fbuf, total_nr, search_pos)
+            if mpos < 0 { break }
+            if mpos > scan_i {
+                dc := rxp_count_nl_avx2(fbuf, scan_i, mpos)
+                if dc > 0 {
+                    lineno += dc
+                    line_start = rxp_rfind_nl_avx2(fbuf, scan_i, mpos) + 1
+                }
+                scan_i = mpos
+            }
+            nl_pos := rxp_find_byte_avx2(fbuf, total_nr, mpos, 10)
+            line_end := if nl_pos < 0 { total_nr } else { nl_pos }
+            mut matched := true
+            if plan.need_verify {
+                mut ce := line_end
+                if ce > line_start and ptr_read_u8(fbuf, ce - 1) == 13 { ce -= 1 }
+                matched = rxp_match_line_raw_ptr(plan.rx_code_p, plan.rx_clen, plan.rx_has_sa, plan.rx_ci, fbuf + line_start, ce - line_start, fuel_p)
+            }
+            if matched {
+                _ff_emit_match_ctx(mut out, fbuf, total_nr, rel_ptr, rel_len, lineno, line_start, line_end, context)
+                hits += 1
+            }
+            if line_end >= total_nr { break }
+            search_pos = line_end + 1
+            scan_i = search_pos
+            line_start = search_pos
+            lineno += 1
+        }
+        return hits
+    }
+
+    // Tier 5 (`PLAN_REGEX_RAW`): Zero-copy AVX2 line stepping + Zero-Alloc Raw-Pointer VM!
+    mut pos := 0
+    mut lno := 1
+    mut hits := 0
+    while pos < total_nr and hits < max_hits {
+        nl_pos := rxp_find_byte_avx2(fbuf, total_nr, pos, 10)
+        line_end := if nl_pos < 0 { total_nr } else { nl_pos }
+        mut ce := line_end
+        if ce > pos and ptr_read_u8(fbuf, ce - 1) == 13 { ce -= 1 }
+        if rxp_match_line_raw_ptr(plan.rx_code_p, plan.rx_clen, plan.rx_has_sa, plan.rx_ci, fbuf + pos, ce - pos, fuel_p) {
+            if files_only { return 1 }
+            _ff_emit_match_ctx(mut out, fbuf, total_nr, rel_ptr, rel_len, lno, pos, line_end, context)
+            hits += 1
+        }
+        lno += 1
+        if line_end >= total_nr { break }
+        pos = line_end + 1
+    }
+    return hits
+}
+
+// --- Multi-Core Parallel Grep Chunk Worker ---
+// `job_ctx` layout (128B):
+//   [0]=api_k32, [1]=f_mb, [2]=f_cfw, [3]=f_gs, [4]=f_rf, [5]=f_close,
+//   [6]=plan_ptr (packed RxPlanView fields, 160B — pure raw i64s, zero Perceus RC!),
+//   [7]=abs_ptrs, [8]=abs_lens, [9]=rel_ptrs, [10]=rel_lens, [11]=known_szs,
+//   [12]=slots_out (i64[n * 3]: [res_ptr, res_len, hits]),
+//   [13]=context, [14]=rem_hits_cap, [15]=files_only_flag
+
+unsafe fn _ff_pack_plan(pv: RxPlanView) -> i64 {
+    p := mem_alloc_aligned(160)
+    ptr_write_i64(p, 0, pv.mode)
+    ptr_write_i64(p, 1, if pv.ignore_case { 1 } else { 0 })
+    ptr_write_i64(p, 2, if pv.need_verify { 1 } else { 0 })
+    ptr_write_i64(p, 3, if pv.all_start_anchored { 1 } else { 0 })
+    ptr_write_i64(p, 4, pv.n_count)
+    ptr_write_i64(p, 5, pv.n_buf)
+    ptr_write_i64(p, 6, pv.n_meta)
+    ptr_write_i64(p, 7, pv.u_count)
+    ptr_write_i64(p, 8, pv.u_bytes)
+    ptr_write_i64(p, 9, pv.b_head)
+    ptr_write_i64(p, 10, pv.b_nodes)
+    ptr_write_i64(p, 11, pv.bm0)
+    ptr_write_i64(p, 12, pv.bm1)
+    ptr_write_i64(p, 13, pv.bm2)
+    ptr_write_i64(p, 14, pv.bm3)
+    ptr_write_i64(p, 15, pv.rx_code_p)
+    ptr_write_i64(p, 16, pv.rx_clen)
+    ptr_write_i64(p, 17, if pv.rx_has_sa { 1 } else { 0 })
+    ptr_write_i64(p, 18, if pv.rx_ci { 1 } else { 0 })
+    return p
+}
+
+unsafe fn _ff_unpack_plan(p: i64) -> RxPlanView {
+    return RxPlanView(
+        mode = ptr_read_i64(p, 0),
+        ignore_case = ptr_read_i64(p, 1) != 0,
+        need_verify = ptr_read_i64(p, 2) != 0,
+        all_start_anchored = ptr_read_i64(p, 3) != 0,
+        n_count = ptr_read_i64(p, 4),
+        n_buf = ptr_read_i64(p, 5),
+        n_meta = ptr_read_i64(p, 6),
+        u_count = ptr_read_i64(p, 7),
+        u_bytes = ptr_read_i64(p, 8),
+        b_head = ptr_read_i64(p, 9),
+        b_nodes = ptr_read_i64(p, 10),
+        bm0 = ptr_read_i64(p, 11),
+        bm1 = ptr_read_i64(p, 12),
+        bm2 = ptr_read_i64(p, 13),
+        bm3 = ptr_read_i64(p, 14),
+        rx_code_p = ptr_read_i64(p, 15),
+        rx_clen = ptr_read_i64(p, 16),
+        rx_has_sa = ptr_read_i64(p, 17) != 0,
+        rx_ci = ptr_read_i64(p, 18) != 0
+    )
+}
+
+unsafe fn _ff_read_text_worker(f_mb: i64, f_cfw: i64, f_gs: i64, f_rf: i64, f_close: i64, sc: i64, path_ptr: i64, path_len: i64, known_sz: i64) -> (i64, i64) {
+    if known_sz == 0 or known_sz > 33554432 { return (0, 0) }
+    av := ptr_read_i64(sc, 0)
+    fsize_box := ptr_read_i64(sc, 1)
+    nread_box := ptr_read_i64(sc, 2)
+    wbuf := ptr_read_i64(sc, 4)
+
+    _ := _ff_to_wide_raw(f_mb, av, path_ptr, path_len, wbuf, 4096)
+    ptr_write_i64(av, 0, wbuf); ptr_write_i64(av, 1, 0x80000000); ptr_write_i64(av, 2, 7)
+    ptr_write_i64(av, 3, 0); ptr_write_i64(av, 4, 3); ptr_write_i64(av, 5, 0x08000000); ptr_write_i64(av, 6, 0)
+    hf := c_call_v(f_cfw, 7, av)
+    if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return (0, 0) }
+
+    mut fsz := known_sz
+    if fsz < 0 {
+        ptr_write_i64(fsize_box, 0, 0)
+        ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fsize_box)
+        ok_sz := (c_call_v(f_gs, 2, av) & 0xFFFFFFFF) != 0
+        fsz = if ok_sz { ptr_read_i64(fsize_box, 0) } else { -1 }
+    }
+    if fsz <= 0 or fsz > 33554432 {
+        ptr_write_i64(av, 0, hf); _ := c_call_v(f_close, 1, av)
+        return (0, 0)
+    }
+
+    first_req := if fsz <= 262144 { fsz } else { 4096 }
+    mut fbuf := wf_scratch_ensure_fbuf(sc, first_req + 64)
+    if fbuf == 0 {
+        ptr_write_i64(av, 0, hf); _ := c_call_v(f_close, 1, av)
+        return (0, 0)
+    }
+    ptr_write_i64(nread_box, 0, 0)
+    ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf); ptr_write_i64(av, 2, first_req)
+    ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+    ok_h := (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) != 0
+    hn := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+    if not ok_h or hn <= 0 or _ff_has_nul_avx2(fbuf, hn) {
+        ptr_write_i64(av, 0, hf); _ := c_call_v(f_close, 1, av)
+        return (0, 0)
+    }
+    mut total_nr := hn
+    if fsz > total_nr {
+        fbuf = wf_scratch_grow_fbuf(sc, total_nr, fsz + 64)
+        if fbuf == 0 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(f_close, 1, av)
+            return (0, 0)
+        }
+        while total_nr < fsz {
+            rem := fsz - total_nr
+            req := if rem > 16777216 { 16777216 } else { rem }
+            ptr_write_i64(nread_box, 0, 0)
+            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf + total_nr); ptr_write_i64(av, 2, req)
+            ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+            if (c_call_v(f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+            nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+            if nr <= 0 { break }
+            total_nr += nr
+        }
+    }
+    ptr_write_i64(av, 0, hf); _ := c_call_v(f_close, 1, av)
+    return (fbuf, total_nr)
+}
+
+fn _ff_grep_par_worker(warg: i64) -> i64 {
+    unsafe {
+        sc := ptr_read_i64(warg, 2)
+        jctx := ptr_read_i64(warg, 3)
+        f_mb := ptr_read_i64(jctx, 1)
+        f_cfw := ptr_read_i64(jctx, 2)
+        f_gs := ptr_read_i64(jctx, 3)
+        f_rf := ptr_read_i64(jctx, 4)
+        f_close := ptr_read_i64(jctx, 5)
+        plan := _ff_unpack_plan(ptr_read_i64(jctx, 6))
+        abs_ptrs := ptr_read_i64(jctx, 7)
+        abs_lens := ptr_read_i64(jctx, 8)
+        rel_ptrs := ptr_read_i64(jctx, 9)
+        rel_lens := ptr_read_i64(jctx, 10)
+        known_szs := ptr_read_i64(jctx, 11)
+        slots := ptr_read_i64(jctx, 12)
+        context := ptr_read_i64(jctx, 13)
+        rem_cap := ptr_read_i64(jctx, 14)
+        files_only := ptr_read_i64(jctx, 15) != 0
+        fuel_p := ptr_read_i64(sc, 6)
+
+        while true {
+            idx := par_claim_item(warg)
+            if idx < 0 { break }
+            ap := ptr_read_i64(abs_ptrs, idx)
+            al := ptr_read_i64(abs_lens, idx)
+            rp := ptr_read_i64(rel_ptrs, idx)
+            rl := ptr_read_i64(rel_lens, idx)
+            ksz := ptr_read_i64(known_szs, idx)
+            (fbuf, total_nr) := _ff_read_text_worker(f_mb, f_cfw, f_gs, f_rf, f_close, sc, ap, al, ksz)
+            if fbuf == 0 or total_nr <= 0 {
+                ptr_write_i64(slots, idx * 3, 0)
+                ptr_write_i64(slots, idx * 3 + 1, 0)
+                ptr_write_i64(slots, idx * 3 + 2, 0)
+                continue
+            }
+            if files_only {
+                mut dummy := DynBuf(ptr = 0, len = 0, cap = 0)
+                h := _ff_grep_scan_buf(plan, fbuf, total_nr, rp, rl, 0, 1, true, fuel_p, mut dummy)
+                ptr_write_i64(slots, idx * 3, 0)
+                ptr_write_i64(slots, idx * 3 + 1, 0)
+                ptr_write_i64(slots, idx * 3 + 2, h)
+                continue
+            }
+            // Fast 0-alloc skip when file has 0 candidate hits (95-99% of files!)
+            if plan.mode >= 1 and plan.mode <= 4 {
+                if rxp_find_candidate_v(plan, fbuf, total_nr, 0) < 0 {
+                    ptr_write_i64(slots, idx * 3, 0)
+                    ptr_write_i64(slots, idx * 3 + 1, 0)
+                    ptr_write_i64(slots, idx * 3 + 2, 0)
+                    continue
+                }
+            }
+            mut lout := db_new(512)
+            h := _ff_grep_scan_buf(plan, fbuf, total_nr, rp, rl, context, rem_cap, false, fuel_p, mut lout)
+            if h > 0 and lout.len > 0 {
+                ptr_write_i64(slots, idx * 3, lout.ptr)
+                ptr_write_i64(slots, idx * 3 + 1, lout.len)
+                ptr_write_i64(slots, idx * 3 + 2, h)
+            } else {
+                db_free(move lout)
+                ptr_write_i64(slots, idx * 3, 0)
+                ptr_write_i64(slots, idx * 3 + 1, 0)
+                ptr_write_i64(slots, idx * 3 + 2, 0)
+            }
+        }
+        return 0
+    }
+}
+
+// Fast Win32 UTF-16 glob (FindFirstFileExW LARGE_FETCH + prefix pruning + exact top-only vs recursive POSIX matching!)
+fn ff_glob_sc(api: PxApi, sc: i64, root: str, pat: str, include_hidden: bool = false, limit: i64 = 500) -> str {
+    if limit <= 0 or api.f_ff == 0 or api.f_fn == 0 or api.f_fc == 0 { return "" }
+
+    gp := _ff_glob_plan(if str_len(pat) > 0 { pat } else { "**/*" }, include_hidden)
+    if gp.impossible { return "" }
+    inc_h := gp.inc_hidden
+    ext_len := str_len(gp.ext_s)
+    start_dir := if str_len(gp.sub_prefix) > 0 {
+        sub_w := str_replace(gp.sub_prefix, "/", "\\")
+        f"{root}\\{sub_w}"
+    } else { root }
 
     mut paths := svec_new(64, 4096)
-    mut dir_q := svec_new(32, 2048)
-    mut rel_q := svec_new(32, 2048)
-    svec_push(mut dir_q, root)
-    svec_push(mut rel_q, "")
+    mut dir_q := svec_new(16, 1024)
+    mut rel_q := svec_new(16, 1024)
+    svec_push(mut dir_q, start_dir)
+    svec_push(mut rel_q, gp.sub_prefix)
 
     unsafe {
-        av := api.s_av
-        fdata := ffi_alloc(640)
-        wbuf := ffi_alloc(8192)
-        nbuf := ffi_alloc(4096)
-        ext_p := ext_s as i64
+        av := ptr_read_i64(sc, 0)
+        fdata := ptr_read_i64(sc, 3)
+        wbuf := ptr_read_i64(sc, 4)
+        nbuf := ptr_read_i64(sc, 5)
+        ext_p := gp.ext_s as i64
 
         mut qi := 0
         mut scanned := 0
@@ -247,9 +707,7 @@ fn ff_glob(api: PxApi, root: str, pat: str, include_hidden: bool = false, limit:
             qi += 1
             pdir := f"{cur_dir}\\*"
             _ := _ff_to_wide(api.f_mb, av, pdir, wbuf, 4096)
-            ptr_write_i64(av, 0, wbuf)
-            ptr_write_i64(av, 1, fdata)
-            hf := c_call_v(f_ff, 2, av)
+            hf := _ff_find_first(api, av, wbuf, fdata)
             if hf != -1 and hf != 0xFFFFFFFFFFFFFFFF {
                 mut more := true
                 while more and svec_len(paths) < limit {
@@ -261,7 +719,7 @@ fn ff_glob(api: PxApi, root: str, pat: str, include_hidden: bool = false, limit:
                             is_dir := (attrs & 0x10) != 0
                             is_rep := (attrs & 0x400) != 0
                             if is_dir {
-                                if not is_rep and not _ff_is_ignored_dir(nbuf, nl) {
+                                if not gp.top_only and not is_rep and not _ff_is_ignored_dir(nbuf, nl) {
                                     nm := ffi_read_cstr(nbuf, nl)
                                     rel := nm if str_len(cur_rel) == 0 else f"{cur_rel}/{nm}"
                                     svec_push(mut dir_q, f"{cur_dir}\\{nm}")
@@ -271,19 +729,18 @@ fn ff_glob(api: PxApi, root: str, pat: str, include_hidden: bool = false, limit:
                                 scanned += 1
                                 nm := ffi_read_cstr(nbuf, nl)
                                 rel := nm if str_len(cur_rel) == 0 else f"{cur_rel}/{nm}"
-                                if simple_ext or glob_match(rel, pat_s, false) {
+                                if gp.simple_all or glob_match(rel, gp.norm_pat, false) {
                                     svec_push(mut paths, rel)
                                 }
                             }
                         }
                     }
                     ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fdata)
-                    more = (c_call_v(f_fn, 2, av) & 0xFFFFFFFF) != 0
+                    more = (c_call_v(api.f_fn, 2, av) & 0xFFFFFFFF) != 0
                 }
-                ptr_write_i64(av, 0, hf); _ := c_call_v(f_fc, 1, av)
+                ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_fc, 1, av)
             }
         }
-        ffi_free(nbuf); ffi_free(wbuf); ffi_free(fdata)
     }
 
     svec_free(move dir_q)
@@ -294,7 +751,324 @@ fn ff_glob(api: PxApi, root: str, pat: str, include_hidden: bool = false, limit:
     return joined
 }
 
-// Fast Win32 UTF-16 + AVX2 Grep (zero per-file allocs for literal matches, compiles regex once, caps minified lines)
+fn ff_glob(api: PxApi, root: str, pat: str, include_hidden: bool = false, limit: i64 = 500) -> str {
+    return ff_glob_sc(api, wf_main_scratch(api), root, pat, include_hidden, limit)
+}
+
+// Fast Ripgrep-Grade AVX2 + Multi-Core Grep (100% accurate across all regex/literal/anchor/context/files_only modes!)
+fn ff_grep_sc(
+    api: PxApi,
+    sc: i64,
+    root: str,
+    pat: str,
+    glob_filter: str = "",
+    ignore_case: bool = false,
+    use_regex: bool = true,
+    context: i64 = 0,
+    max_results: i64 = 200,
+    files_only: bool = false,
+    include_hidden: bool = false
+) -> str {
+    if str_len(pat) == 0 or max_results <= 0 { return "" }
+    if api.f_ff == 0 or api.f_fn == 0 or api.f_fc == 0 or api.f_gs == 0 { return "" }
+
+    plan := rxp_compile(pat, ignore_case, use_regex)
+    if plan.mode == 0 {
+        rxp_free(move plan)
+        return "[grep error: invalid regex pattern]"
+    }
+    if plan.mode == 6 {
+        rxp_free(move plan)
+        return ""
+    }
+
+    pv := rxp_view(plan)
+
+    // Fast zero-alloc Win32 GetFileAttributesExW check: resolves existence, is_file vs is_dir, AND file size in 1 syscall!
+    mut is_single := false
+    mut single_sz := -1
+    if api.f_gfaex != 0 {
+        unsafe {
+            av0 := ptr_read_i64(sc, 0)
+            info0 := ptr_read_i64(sc, 3) // reuse 640B fdata buffer (needs 36B)
+            wbuf0 := ptr_read_i64(sc, 4)
+            _ := _ff_to_wide(api.f_mb, av0, root, wbuf0, 4096)
+            ok_a := (ffi_call3(api.f_gfaex, wbuf0, 0, info0) & 0xFFFFFFFF) != 0
+            if not ok_a {
+                rxp_free(move plan)
+                return ""
+            }
+            attrs0 := ffi_read_u32_le(info0, 0)
+            if (attrs0 & 0x10) == 0 {
+                is_single = true
+                sz_h0 := ffi_read_u32_le(info0, 28)
+                sz_l0 := ffi_read_u32_le(info0, 32)
+                single_sz = (sz_h0 << 32) | (sz_l0 & 0xFFFFFFFF)
+            }
+        }
+    } else {
+        is_single = fs_is_file(root)
+    }
+
+    // Single-file ultra-fast direct path (0 directory walk, 0 thread pool overhead, 0 GetFileSizeEx!)
+    if is_single {
+        mut out := db_new(2048)
+        rel_file := path_basename(root)
+        unsafe {
+            fuel_p := ptr_read_i64(sc, 6)
+            (fbuf, total_nr) := _ff_read_text_into_sc(api, sc, root as i64, str_len(root), single_sz, 33554432)
+            if fbuf != 0 and total_nr > 0 {
+                h := _ff_grep_scan_buf(pv, fbuf, total_nr, rel_file as i64, str_len(rel_file), context, max_results, files_only, fuel_p, mut out)
+                if files_only and h > 0 {
+                    db_push_str(mut out, rel_file)
+                }
+            }
+        }
+        rxp_free(move plan)
+        return db_take_str(move out)
+    }
+
+    gp := _ff_glob_plan(glob_filter, include_hidden)
+    if gp.impossible {
+        rxp_free(move plan)
+        return ""
+    }
+    ext_len := str_len(gp.ext_s)
+    has_gfilter := not gp.simple_all
+    eff_inc_h := gp.inc_hidden
+    start_dir := if str_len(gp.sub_prefix) > 0 {
+        sub_w := str_replace(gp.sub_prefix, "/", "\\")
+        f"{root}\\{sub_w}"
+    } else { root }
+
+    mut out := db_new(4096)
+    mut fhits := svec_new(32, 1024)
+    mut hits := 0
+    mut dir_q := svec_new(32, 2048)
+    mut rel_q := svec_new(32, 2048)
+    svec_push(mut dir_q, start_dir)
+    svec_push(mut rel_q, gp.sub_prefix)
+
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        fdata := ptr_read_i64(sc, 3)
+        wbuf := ptr_read_i64(sc, 4)
+        nbuf := ptr_read_i64(sc, 5)
+        fuel_p := ptr_read_i64(sc, 6)
+        ext_p := gp.ext_s as i64
+
+        mut qi := 0
+        mut hfind := -1
+        mut more := false
+        mut cur_dir := ""
+        mut cur_rel := ""
+        mut chunk_idx := 0
+        packed_plan := _ff_pack_plan(pv)
+
+        // Adaptive chunked walk + parallel scan:
+        //   chunk 0 (up to 24 files): sequential with instant early-stop on common hits (0 thread wakeup!)
+        //   chunk 1 (up to 64 files): 4-core parallel
+        //   chunk 2+ (up to 512 files): 4-core parallel saturation for deep repo scans
+        while hits < max_results {
+            chunk_cap := if chunk_idx == 0 { 24 } else if chunk_idx == 1 { 64 } else { 512 }
+            mut c_abs := svec_new(chunk_cap, chunk_cap * 64)
+            mut c_rel := svec_new(chunk_cap, chunk_cap * 32)
+            c_szs := ibuf_new(chunk_cap)
+
+            while svec_len(c_abs) < chunk_cap {
+                if hfind == -1 {
+                    if qi >= dir_q.count { break }
+                    cur_dir = svec_get(dir_q, qi)
+                    cur_rel = svec_get(rel_q, qi)
+                    qi += 1
+                    pdir := f"{cur_dir}\\*"
+                    _ := _ff_to_wide(api.f_mb, av, pdir, wbuf, 4096)
+                    hfind = _ff_find_first(api, av, wbuf, fdata)
+                    more = (hfind != -1 and hfind != 0xFFFFFFFFFFFFFFFF)
+                    if not more { hfind = -1; continue }
+                }
+                if not more {
+                    ptr_write_i64(av, 0, hfind); _ := c_call_v(api.f_fc, 1, av)
+                    hfind = -1
+                    continue
+                }
+                nl := _ff_from_wide(api.f_wc, av, fdata + 44, nbuf, 4096)
+                attrs := ffi_read_u32_le(fdata, 0)
+                sz_hi := ffi_read_u32_le(fdata, 28)
+                sz_lo := ffi_read_u32_le(fdata, 32)
+                fsz := (sz_hi << 32) | (sz_lo & 0xFFFFFFFF)
+
+                ptr_write_i64(av, 0, hfind); ptr_write_i64(av, 1, fdata)
+                more = (c_call_v(api.f_fn, 2, av) & 0xFFFFFFFF) != 0
+
+                is_dot := (nl == 1 and ptr_read_u8(nbuf, 0) == 46) or (nl == 2 and ptr_read_u8(nbuf, 0) == 46 and ptr_read_u8(nbuf, 1) == 46)
+                if nl <= 0 or is_dot { continue }
+                if not eff_inc_h and ptr_read_u8(nbuf, 0) == 46 { continue }
+                is_dir := (attrs & 0x10) != 0
+                is_rep := (attrs & 0x400) != 0
+                if is_dir {
+                    if not gp.top_only and not is_rep and not _ff_is_ignored_dir(nbuf, nl) {
+                        nm := ffi_read_cstr(nbuf, nl)
+                        rel := nm if str_len(cur_rel) == 0 else f"{cur_rel}/{nm}"
+                        svec_push(mut dir_q, f"{cur_dir}\\{nm}")
+                        svec_push(mut rel_q, rel)
+                    }
+                    continue
+                }
+                if fsz <= 0 or fsz > 33554432 { continue }
+                if ext_len > 0 and not _ff_ends_with_raw(nbuf, nl, ext_p, ext_len) { continue }
+                nm := ffi_read_cstr(nbuf, nl)
+                rel_file := nm if str_len(cur_rel) == 0 else f"{cur_rel}/{nm}"
+                if has_gfilter and not glob_match(rel_file, gp.norm_pat, false) { continue }
+                svec_push(mut c_abs, f"{cur_dir}\\{nm}")
+                svec_push(mut c_rel, rel_file)
+                ibuf_push(c_szs, fsz)
+            }
+
+            cn := svec_len(c_abs)
+            if cn == 0 {
+                svec_free(move c_abs); svec_free(move c_rel); buf_free(move c_szs)
+                break
+            }
+
+            mut ran_par := false
+            if chunk_idx > 0 and cn >= 16 {
+                // Prepare flat read-only pointer arrays + per-file output slots for multi-core scan
+                abs_ptrs := mem_alloc_aligned(cn * 8)
+                abs_lens := mem_alloc_aligned(cn * 8)
+                rel_ptrs := mem_alloc_aligned(cn * 8)
+                rel_lens := mem_alloc_aligned(cn * 8)
+                known_szs := mem_alloc_aligned(cn * 8)
+                slots := mem_alloc_aligned(cn * 3 * 8)
+                mem_set(slots, 0, cn * 3 * 8)
+                mut ci := 0
+                while ci < cn {
+                    as_s := svec_get(c_abs, ci)
+                    rs_s := svec_get(c_rel, ci)
+                    ptr_write_i64(abs_ptrs, ci, as_s as i64)
+                    ptr_write_i64(abs_lens, ci, str_len(as_s))
+                    ptr_write_i64(rel_ptrs, ci, rs_s as i64)
+                    ptr_write_i64(rel_lens, ci, str_len(rs_s))
+                    ptr_write_i64(known_szs, ci, ibuf_get(c_szs, ci))
+                    ci += 1
+                }
+                jctx := mem_alloc_aligned(128)
+                ptr_write_i64(jctx, 0, api.k32)
+                ptr_write_i64(jctx, 1, api.f_mb)
+                ptr_write_i64(jctx, 2, api.f_cfw)
+                ptr_write_i64(jctx, 3, api.f_gs)
+                ptr_write_i64(jctx, 4, api.f_rf)
+                ptr_write_i64(jctx, 5, api.f_close)
+                ptr_write_i64(jctx, 6, packed_plan)
+                ptr_write_i64(jctx, 7, abs_ptrs)
+                ptr_write_i64(jctx, 8, abs_lens)
+                ptr_write_i64(jctx, 9, rel_ptrs)
+                ptr_write_i64(jctx, 10, rel_lens)
+                ptr_write_i64(jctx, 11, known_szs)
+                ptr_write_i64(jctx, 12, slots)
+                ptr_write_i64(jctx, 13, context)
+                ptr_write_i64(jctx, 14, max_results - hits)
+                ptr_write_i64(jctx, 15, if files_only { 1 } else { 0 })
+
+                ran_par = par_dispatch(api, sc, fn_addr(_ff_grep_par_worker), jctx, cn)
+                if ran_par {
+                    // Merge results in exact deterministic order 0..cn-1
+                    ci = 0
+                    while ci < cn {
+                        sp := ptr_read_i64(slots, ci * 3)
+                        sl := ptr_read_i64(slots, ci * 3 + 1)
+                        sh := ptr_read_i64(slots, ci * 3 + 2)
+                        if hits < max_results and sh > 0 {
+                            if files_only {
+                                svec_push(mut fhits, svec_get(c_rel, ci))
+                                hits += 1
+                            } else if hits + sh <= max_results {
+                                if out.len > 0 and sl > 0 { db_push_byte(mut out, 10) }
+                                db_push_raw(mut out, sp, sl)
+                                hits += sh
+                            } else if context <= 0 {
+                                // Emit exact remaining (max_results - hits) lines
+                                need := max_results - hits
+                                mut pos_c := 0
+                                mut taken := 0
+                                while taken < need and pos_c < sl {
+                                    nl_c := rxp_find_byte_avx2(sp, sl, pos_c, 10)
+                                    le_c := if nl_c < 0 { sl } else { nl_c }
+                                    if out.len > 0 { db_push_byte(mut out, 10) }
+                                    db_push_raw(mut out, sp + pos_c, le_c - pos_c)
+                                    taken += 1
+                                    if nl_c < 0 { break }
+                                    pos_c = nl_c + 1
+                                }
+                                hits += taken
+                            } else {
+                                // Exact boundary re-scan for multi-line context
+                                as_b := svec_get(c_abs, ci)
+                                rs_b := svec_get(c_rel, ci)
+                                (fb_b, nr_b) := _ff_read_text_into_sc(api, sc, as_b as i64, str_len(as_b), ibuf_get(c_szs, ci), 33554432)
+                                if fb_b != 0 and nr_b > 0 {
+                                    hits += _ff_grep_scan_buf(pv, fb_b, nr_b, rs_b as i64, str_len(rs_b), context, max_results - hits, false, fuel_p, mut out)
+                                }
+                            }
+                        }
+                        if sp != 0 { mem_free_aligned(sp) }
+                        ci += 1
+                    }
+                }
+                mem_free_aligned(jctx)
+                mem_free_aligned(slots)
+                mem_free_aligned(known_szs)
+                mem_free_aligned(rel_lens)
+                mem_free_aligned(rel_ptrs)
+                mem_free_aligned(abs_lens)
+                mem_free_aligned(abs_ptrs)
+            }
+
+            if not ran_par {
+                mut ci := 0
+                while ci < cn and hits < max_results {
+                    as_s := svec_get(c_abs, ci)
+                    rs_s := svec_get(c_rel, ci)
+                    (fbuf, total_nr) := _ff_read_text_into_sc(api, sc, as_s as i64, str_len(as_s), ibuf_get(c_szs, ci), 33554432)
+                    if fbuf != 0 and total_nr > 0 {
+                        h := _ff_grep_scan_buf(pv, fbuf, total_nr, rs_s as i64, str_len(rs_s), context, max_results - hits, files_only, fuel_p, mut out)
+                        if files_only {
+                            if h > 0 {
+                                svec_push(mut fhits, rs_s)
+                                hits += 1
+                            }
+                        } else {
+                            hits += h
+                        }
+                    }
+                    ci += 1
+                }
+            }
+
+            svec_free(move c_abs); svec_free(move c_rel); buf_free(move c_szs)
+            chunk_idx += 1
+        }
+
+        if hfind != -1 {
+            ptr_write_i64(av, 0, hfind); _ := c_call_v(api.f_fc, 1, av)
+        }
+        mem_free_aligned(packed_plan)
+    }
+
+    svec_free(move dir_q)
+    svec_free(move rel_q)
+    rxp_free(move plan)
+    if files_only {
+        db_free(move out)
+        svec_sort(fhits)
+        res := svec_join(fhits, "\n")
+        svec_free(move fhits)
+        return res
+    }
+    svec_free(move fhits)
+    return db_take_str(move out)
+}
+
 fn ff_grep(
     api: PxApi,
     root: str,
@@ -307,409 +1081,1032 @@ fn ff_grep(
     files_only: bool = false,
     include_hidden: bool = false
 ) -> str {
-    if str_len(pat) == 0 or max_results <= 0 { return "" }
-    is_lit := _ff_is_literal_pat(pat, use_regex)
-    rx := if not is_lit {
-        regex_compile_flags(pat, ignore_case) or Regex(code = ibuf_new(0), has_start_anchor = false, has_end_anchor = false, ignore_case = ignore_case)
-    } else {
-        Regex(code = ibuf_new(0), has_start_anchor = false, has_end_anchor = false, ignore_case = ignore_case)
-    }
-    if not is_lit and ibuf_len(rx.code) == 0 {
-        regex_free(move rx)
-        return "[grep error: invalid regex pattern]"
-    }
-
-    f_ff := ffi_sym(api.k32, "FindFirstFileW")
-    f_fn := ffi_sym(api.k32, "FindNextFileW")
-    f_fc := ffi_sym(api.k32, "FindClose")
-    f_gs := ffi_sym(api.k32, "GetFileSizeEx")
-    if f_ff == 0 or f_fn == 0 or f_fc == 0 or f_gs == 0 {
-        regex_free(move rx)
-        return ""
-    }
-
-    (simple_glob, ext_s) := _ff_ext_hint(glob_filter)
-    ext_len := str_len(ext_s)
-    has_gfilter := str_len(glob_filter) > 0 and not simple_glob
-
-    mut out := db_new(4096)
-    mut fhits := svec_new(32, 1024)
-    mut hits := 0
-
-    // Handle single file path directly
-    is_single_file := fs_is_file(root)
-    mut dir_q := svec_new(32, 2048)
-    mut rel_q := svec_new(32, 2048)
-    if not is_single_file {
-        svec_push(mut dir_q, root)
-        svec_push(mut rel_q, "")
-    }
-
-    unsafe {
-        av := api.s_av
-        fsize_box := api.s_box1
-        nread_box := api.s_box2
-        fdata := ffi_alloc(640)
-        wbuf := ffi_alloc(8192)
-        nbuf := ffi_alloc(4096)
-        mut file_cap := 4194304
-        mut file_buf := mem_alloc_aligned(file_cap)
-        pat_p := pat as i64
-        plen := str_len(pat)
-        ext_p := ext_s as i64
-
-        // Reusable closure-like loop over candidate files
-        mut single_done := false
-        mut qi := 0
-        mut hfind := -1
-        mut more := false
-        mut cur_dir := ""
-        mut cur_rel := ""
-
-        while hits < max_results {
-            mut abs_file := ""
-            mut rel_file := ""
-
-            if is_single_file {
-                if single_done { break }
-                single_done = true
-                abs_file = root
-                rel_file = path_basename(root)
-            } else {
-                if hfind == -1 {
-                    if qi >= dir_q.count { break }
-                    cur_dir = svec_get(dir_q, qi)
-                    cur_rel = svec_get(rel_q, qi)
-                    qi += 1
-                    pdir := f"{cur_dir}\\*"
-                    _ := _ff_to_wide(api.f_mb, av, pdir, wbuf, 4096)
-                    ptr_write_i64(av, 0, wbuf); ptr_write_i64(av, 1, fdata)
-                    hfind = c_call_v(f_ff, 2, av)
-                    more = (hfind != -1 and hfind != 0xFFFFFFFFFFFFFFFF)
-                    if not more { hfind = -1; continue }
-                }
-                if not more {
-                    ptr_write_i64(av, 0, hfind); _ := c_call_v(f_fc, 1, av)
-                    hfind = -1
-                    continue
-                }
-                nl := _ff_from_wide(api.f_wc, av, fdata + 44, nbuf, 4096)
-                ptr_write_i64(av, 0, hfind); ptr_write_i64(av, 1, fdata)
-                more = (c_call_v(f_fn, 2, av) & 0xFFFFFFFF) != 0
-
-                is_dot := (nl == 1 and ptr_read_u8(nbuf, 0) == 46) or (nl == 2 and ptr_read_u8(nbuf, 0) == 46 and ptr_read_u8(nbuf, 1) == 46)
-                if nl <= 0 or is_dot { continue }
-                if not include_hidden and ptr_read_u8(nbuf, 0) == 46 { continue }
-                attrs := ffi_read_u32_le(fdata, 0)
-                is_dir := (attrs & 0x10) != 0
-                is_rep := (attrs & 0x400) != 0
-                if is_dir {
-                    if not is_rep and not _ff_is_ignored_dir(nbuf, nl) {
-                        nm := ffi_read_cstr(nbuf, nl)
-                        rel := nm if str_len(cur_rel) == 0 else f"{cur_rel}/{nm}"
-                        svec_push(mut dir_q, f"{cur_dir}\\{nm}")
-                        svec_push(mut rel_q, rel)
-                    }
-                    continue
-                }
-                if ext_len > 0 and not _ff_ends_with_raw(nbuf, nl, ext_p, ext_len) { continue }
-                nm := ffi_read_cstr(nbuf, nl)
-                rel_file = nm if str_len(cur_rel) == 0 else f"{cur_rel}/{nm}"
-                if has_gfilter and not glob_match(rel_file, glob_filter, false) { continue }
-                abs_file = f"{cur_dir}\\{nm}"
-            }
-
-            // Read & scan file using reusable buffer
-            _ := _ff_to_wide(api.f_mb, av, abs_file, wbuf, 4096)
-            ptr_write_i64(av, 0, wbuf); ptr_write_i64(av, 1, 0x80000000); ptr_write_i64(av, 2, 7)
-            ptr_write_i64(av, 3, 0); ptr_write_i64(av, 4, 3); ptr_write_i64(av, 5, 0x08000000); ptr_write_i64(av, 6, 0)
-            hf := c_call_v(api.f_cfw, 7, av)
-            if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { continue }
-            ptr_write_i64(fsize_box, 0, 0)
-            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fsize_box)
-            ok_sz := (c_call_v(f_gs, 2, av) & 0xFFFFFFFF) != 0
-            fsz := ptr_read_i64(fsize_box, 0)
-            if ok_sz and fsz > 0 and fsz <= 33554432 {
-                first_req := if fsz <= 262144 { fsz } else { 4096 }
-                ptr_write_i64(nread_box, 0, 0)
-                ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, file_buf); ptr_write_i64(av, 2, first_req)
-                ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
-                ok_h := (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) != 0
-                hn := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
-                if ok_h and hn > 0 and not _ff_has_nul_avx2(file_buf, hn) {
-                    mut total_nr := hn
-                    if fsz > hn {
-                        if fsz + 16 > file_cap {
-                            new_fb := mem_alloc_aligned(fsz + 4096)
-                            if new_fb != 0 {
-                                mem_copy(new_fb, file_buf, hn)
-                                mem_free_aligned(file_buf)
-                                file_buf = new_fb
-                                file_cap = fsz + 4096
-                            }
-                        }
-                        if fsz + 16 <= file_cap {
-                            ptr_write_i64(nread_box, 0, 0)
-                            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, file_buf + hn); ptr_write_i64(av, 2, fsz - hn)
-                            ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
-                            if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) != 0 {
-                                total_nr = hn + (ptr_read_i64(nread_box, 0) & 0xFFFFFFFF)
-                            }
-                        }
-                    }
-
-                    if is_lit {
-                        first_m := _ff_find_substr_avx2(file_buf, total_nr, 0, pat_p, plen, ignore_case)
-                        if first_m >= 0 {
-                            if files_only {
-                                svec_push(mut fhits, rel_file)
-                                hits += 1
-                            } else if context <= 0 {
-                                mut lineno := 1
-                                mut scan_i := 0
-                                mut line_start := 0
-                                mut mpos := first_m
-                                while mpos >= 0 and hits < max_results {
-                                    while scan_i < mpos {
-                                        if ptr_read_u8(file_buf, scan_i) == 10 {
-                                            lineno += 1
-                                            line_start = scan_i + 1
-                                        }
-                                        scan_i += 1
-                                    }
-                                    nl_pos := _ff_find_byte_avx2(file_buf, total_nr, mpos, 10)
-                                    line_end := if nl_pos < 0 { total_nr } else { nl_pos }
-                                    mut clean_end := line_end
-                                    if clean_end > line_start and ptr_read_u8(file_buf, clean_end - 1) == 13 { clean_end -= 1 }
-                                    if out.len > 0 { db_push_byte(mut out, 10) }
-                                    db_push_str(mut out, rel_file)
-                                    db_push_byte(mut out, 58)
-                                    db_push_i64(mut out, lineno)
-                                    db_push_str(mut out, ": ")
-                                    _ff_push_capped_line(mut out, file_buf + line_start, clean_end - line_start)
-                                    hits += 1
-                                    if line_end >= total_nr { break }
-                                    mpos = _ff_find_substr_avx2(file_buf, total_nr, line_end + 1, pat_p, plen, ignore_case)
-                                }
-                            } else {
-                                // Literal match WITH context lines
-                                raw_s := buf_to_owned_str(ffi_read_bytes(file_buf, total_nr))
-                                mut lines := svec_new(128, 4096)
-                                mut lp := 0
-                                rn := str_len(raw_s)
-                                while lp <= rn {
-                                    mut nl_p := str_find_byte(raw_s, 10, lp)
-                                    if nl_p < 0 { nl_p = rn }
-                                    mut ce := nl_p
-                                    if ce > lp and str_byte(raw_s, ce - 1) == 13 { ce -= 1 }
-                                    svec_push(mut lines, str_slice(raw_s, lp, ce))
-                                    if nl_p >= rn { break }
-                                    lp = nl_p + 1
-                                }
-                                nlines := svec_len(lines)
-                                mut li := 0
-                                while li < nlines and hits < max_results {
-                                    ltxt := svec_get(lines, li)
-                                    if _ff_find_substr_avx2(ltxt as i64, str_len(ltxt), 0, pat_p, plen, ignore_case) >= 0 {
-                                        mut cs := if li - context < 0 { 0 } else { li - context }
-                                        mut ce := if li + context >= nlines { nlines - 1 } else { li + context }
-                                        mut cj := cs
-                                        while cj <= ce {
-                                            sep := if cj == li { ":" } else { "-" }
-                                            if out.len > 0 { db_push_byte(mut out, 10) }
-                                            db_push_str(mut out, f"{rel_file}{sep}{cj + 1}{sep} ")
-                                            ls_c := svec_get(lines, cj)
-                                            _ff_push_capped_line(mut out, ls_c as i64, str_len(ls_c))
-                                            cj += 1
-                                        }
-                                        hits += 1
-                                    }
-                                    li += 1
-                                }
-                                svec_free(move lines)
-                            }
-                        }
-                    } else {
-                        // Compiled regex scan over file
-                        raw_s := buf_to_owned_str(ffi_read_bytes(file_buf, total_nr))
-                        if files_only {
-                            if regex_is_match_compiled(rx, raw_s) {
-                                svec_push(mut fhits, rel_file)
-                                hits += 1
-                            }
-                        } else if context <= 0 {
-                            mut pos := 0
-                            mut lno := 1
-                            rn := str_len(raw_s)
-                            while pos < rn and hits < max_results {
-                                mut nl_p := str_find_byte(raw_s, 10, pos)
-                                if nl_p < 0 { nl_p = rn }
-                                mut lend := nl_p
-                                if lend > pos and str_byte(raw_s, lend - 1) == 13 { lend -= 1 }
-                                line := str_slice(raw_s, pos, lend)
-                                if regex_is_match_compiled(rx, line) {
-                                    if out.len > 0 { db_push_byte(mut out, 10) }
-                                    db_push_str(mut out, f"{rel_file}:{lno}: ")
-                                    _ff_push_capped_line(mut out, line as i64, str_len(line))
-                                    hits += 1
-                                }
-                                lno += 1
-                                if nl_p >= rn { break }
-                                pos = nl_p + 1
-                            }
-                        } else {
-                            mut lines := svec_new(128, 4096)
-                            mut lp := 0
-                            rn := str_len(raw_s)
-                            while lp <= rn {
-                                mut nl_p := str_find_byte(raw_s, 10, lp)
-                                if nl_p < 0 { nl_p = rn }
-                                mut ce := nl_p
-                                if ce > lp and str_byte(raw_s, ce - 1) == 13 { ce -= 1 }
-                                svec_push(mut lines, str_slice(raw_s, lp, ce))
-                                if nl_p >= rn { break }
-                                lp = nl_p + 1
-                            }
-                            nlines := svec_len(lines)
-                            mut li := 0
-                            while li < nlines and hits < max_results {
-                                if regex_is_match_compiled(rx, svec_get(lines, li)) {
-                                    mut cs := if li - context < 0 { 0 } else { li - context }
-                                    mut ce := if li + context >= nlines { nlines - 1 } else { li + context }
-                                    mut cj := cs
-                                    while cj <= ce {
-                                        sep := if cj == li { ":" } else { "-" }
-                                        if out.len > 0 { db_push_byte(mut out, 10) }
-                                        db_push_str(mut out, f"{rel_file}{sep}{cj + 1}{sep} ")
-                                        ls_c := svec_get(lines, cj)
-                                        _ff_push_capped_line(mut out, ls_c as i64, str_len(ls_c))
-                                        cj += 1
-                                    }
-                                    hits += 1
-                                }
-                                li += 1
-                            }
-                            svec_free(move lines)
-                        }
-                    }
-                }
-            }
-            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
-        }
-        if hfind != -1 {
-            ptr_write_i64(av, 0, hfind); _ := c_call_v(f_fc, 1, av)
-        }
-        mem_free_aligned(file_buf)
-        ffi_free(nbuf); ffi_free(wbuf); ffi_free(fdata)
-    }
-
-    svec_free(move dir_q)
-    svec_free(move rel_q)
-    regex_free(move rx)
-    if files_only {
-        db_free(move out)
-        svec_sort(fhits)
-        res := svec_join(fhits, "\n")
-        svec_free(move fhits)
-        return res
-    }
-    svec_free(move fhits)
-    return db_take_str(move out)
+    return ff_grep_sc(api, wf_main_scratch(api), root, pat, glob_filter, ignore_case, use_regex, context, max_results, files_only, include_hidden)
 }
 
+// --- Zero-Alloc Raw-Buffer Symbol Outline Extractor (`ff_find_symbols`) ---
+
+@no_alloc
 fn _ff_is_ident_ch(b: i64) -> bool {
     return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95
 }
 
-fn _ff_match_sym_line(line: str) -> (str, str) {
-    n := str_len(line)
+unsafe fn _ff_raw_starts(p: i64, rem: i64, lit: str) -> bool {
+    ll := str_len(lit)
+    if rem < ll { return false }
+    lp := lit as i64
     mut i := 0
-    while i < n and (str_byte(line, i) == 32 or str_byte(line, i) == 9) { i += 1 }
-    if i >= n { return ("", "") }
-    rest := str_slice(line, i, n)
-    mut p := 0
-    if str_starts_with(rest, "export ") { p += 7 }
-    if str_starts_with(str_slice(rest, p, str_len(rest)), "pub ") { p += 4 }
-    if str_starts_with(str_slice(rest, p, str_len(rest)), "unsafe ") { p += 7 }
-    if str_starts_with(str_slice(rest, p, str_len(rest)), "async ") { p += 6 }
-    tail := str_slice(rest, p, str_len(rest))
-    mut kind := ""
+    while i < ll {
+        if ptr_read_u8(p, i) != ptr_read_u8(lp, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Zero-alloc raw-line symbol matcher -> `(kind_id, name_start, name_end)` (kind_id: 0=none, 1=function, 2=class)
+unsafe fn _ff_match_sym_raw(buf: i64, ls: i64, le: i64) -> (i64, i64, i64) {
+    mut i := ls
+    while i < le {
+        b := ptr_read_u8(buf, i)
+        if b == 32 or b == 9 { i += 1 } else { break }
+    }
+    if i >= le { return (0, 0, 0) }
+    // Fast 1-byte reject: skips ~85% of non-declaration lines immediately!
+    fb := ptr_read_u8(buf, i)
+    if fb != 100 and fb != 102 and fb != 99 and fb != 115 and fb != 105 and fb != 101 and fb != 112 and fb != 117 and fb != 97 {
+        return (0, 0, 0)
+    }
+    mut p := i
+    if fb == 101 and _ff_raw_starts(buf + p, le - p, "export ") { p += 7 }
+    if p < le and ptr_read_u8(buf, p) == 112 and _ff_raw_starts(buf + p, le - p, "pub ") { p += 4 }
+    if p < le and ptr_read_u8(buf, p) == 117 and _ff_raw_starts(buf + p, le - p, "unsafe ") { p += 7 }
+    if p < le and ptr_read_u8(buf, p) == 97 and _ff_raw_starts(buf + p, le - p, "async ") { p += 6 }
+    if p >= le { return (0, 0, 0) }
+
+    rem := le - p
+    b0 := ptr_read_u8(buf, p)
+    mut kind := 0
     mut klen := 0
-    if str_starts_with(tail, "def ") { kind = "function"; klen = 4 }
-    else if str_starts_with(tail, "fn ") { kind = "function"; klen = 3 }
-    else if str_starts_with(tail, "function ") { kind = "function"; klen = 9 }
-    else if str_starts_with(tail, "class ") { kind = "class"; klen = 6 }
-    else if str_starts_with(tail, "struct ") { kind = "class"; klen = 7 }
-    else if str_starts_with(tail, "interface ") { kind = "class"; klen = 10 }
-    else if str_starts_with(tail, "enum ") { kind = "class"; klen = 5 }
-    if klen == 0 { return ("", "") }
+    if b0 == 100 and _ff_raw_starts(buf + p, rem, "def ") { kind = 1; klen = 4 }
+    else if b0 == 102 {
+        if _ff_raw_starts(buf + p, rem, "fn ") { kind = 1; klen = 3 }
+        else if _ff_raw_starts(buf + p, rem, "func ") { kind = 1; klen = 5 }
+        else if _ff_raw_starts(buf + p, rem, "function ") { kind = 1; klen = 9 }
+    } else if b0 == 99 and _ff_raw_starts(buf + p, rem, "class ") { kind = 2; klen = 6 }
+    else if b0 == 115 and _ff_raw_starts(buf + p, rem, "struct ") { kind = 2; klen = 7 }
+    else if b0 == 105 and _ff_raw_starts(buf + p, rem, "interface ") { kind = 2; klen = 10 }
+    else if b0 == 101 and _ff_raw_starts(buf + p, rem, "enum ") { kind = 2; klen = 5 }
+    if klen == 0 { return (0, 0, 0) }
 
     mut ns := p + klen
-    rl := str_len(rest)
-    while ns < rl and str_byte(rest, ns) == 32 { ns += 1 }
-    if ns >= rl { return ("", "") }
-    b0 := str_byte(rest, ns)
-    if not ((b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or b0 == 95) { return ("", "") }
+    while ns < le and ptr_read_u8(buf, ns) == 32 { ns += 1 }
+    if ns >= le { return (0, 0, 0) }
+    nb0 := ptr_read_u8(buf, ns)
+    if not ((nb0 >= 65 and nb0 <= 90) or (nb0 >= 97 and nb0 <= 122) or nb0 == 95) { return (0, 0, 0) }
     mut ne := ns + 1
-    while ne < rl and _ff_is_ident_ch(str_byte(rest, ne)) { ne += 1 }
-    return (kind, str_slice(rest, ns, ne))
+    while ne < le and _ff_is_ident_ch(ptr_read_u8(buf, ne)) { ne += 1 }
+    return (kind, ns, ne)
+}
+
+unsafe fn _ff_scan_syms_buf(fbuf: i64, total_nr: i64, rel_ptr: i64, rel_len: i64, kf: i64, max_syms: i64, mut out: DynBuf) -> i64 {
+    mut pos := 0
+    mut lno := 1
+    mut cnt := 0
+    while pos < total_nr and cnt < max_syms {
+        nl := rxp_find_byte_avx2(fbuf, total_nr, pos, 10)
+        le := if nl < 0 { total_nr } else { nl }
+        mut ce := le
+        if ce > pos and ptr_read_u8(fbuf, ce - 1) == 13 { ce -= 1 }
+        (k, ns, ne) := _ff_match_sym_raw(fbuf, pos, ce)
+        if k > 0 and (kf == 0 or kf == k) {
+            if out.len > 0 { db_push_byte(mut out, 10) }
+            db_push_raw(mut out, rel_ptr, rel_len)
+            db_push_byte(mut out, 58)
+            db_push_i64(mut out, lno)
+            if k == 1 { db_push_str(mut out, " function ") } else { db_push_str(mut out, " class ") }
+            db_push_raw(mut out, fbuf + ns, ne - ns)
+            cnt += 1
+        }
+        lno += 1
+        if le >= total_nr { break }
+        pos = le + 1
+    }
+    return cnt
+}
+
+fn _ff_sym_par_worker(warg: i64) -> i64 {
+    unsafe {
+        sc := ptr_read_i64(warg, 2)
+        jctx := ptr_read_i64(warg, 3)
+        f_mb := ptr_read_i64(jctx, 0)
+        f_cfw := ptr_read_i64(jctx, 1)
+        f_gs := ptr_read_i64(jctx, 2)
+        f_rf := ptr_read_i64(jctx, 3)
+        f_close := ptr_read_i64(jctx, 4)
+        abs_ptrs := ptr_read_i64(jctx, 5)
+        abs_lens := ptr_read_i64(jctx, 6)
+        rel_ptrs := ptr_read_i64(jctx, 7)
+        rel_lens := ptr_read_i64(jctx, 8)
+        slots := ptr_read_i64(jctx, 9)
+        kf := ptr_read_i64(jctx, 10)
+        lim := ptr_read_i64(jctx, 11)
+        while true {
+            idx := par_claim_item(warg)
+            if idx < 0 { break }
+            (fbuf, total_nr) := _ff_read_text_worker(f_mb, f_cfw, f_gs, f_rf, f_close, sc, ptr_read_i64(abs_ptrs, idx), ptr_read_i64(abs_lens, idx), -1)
+            if fbuf == 0 or total_nr <= 0 {
+                ptr_write_i64(slots, idx * 3, 0); ptr_write_i64(slots, idx * 3 + 1, 0); ptr_write_i64(slots, idx * 3 + 2, 0)
+                continue
+            }
+            mut lout := db_new(512)
+            c := _ff_scan_syms_buf(fbuf, total_nr, ptr_read_i64(rel_ptrs, idx), ptr_read_i64(rel_lens, idx), kf, lim, mut lout)
+            if c > 0 and lout.len > 0 {
+                ptr_write_i64(slots, idx * 3, lout.ptr); ptr_write_i64(slots, idx * 3 + 1, lout.len); ptr_write_i64(slots, idx * 3 + 2, c)
+            } else {
+                db_free(move lout)
+                ptr_write_i64(slots, idx * 3, 0); ptr_write_i64(slots, idx * 3 + 1, 0); ptr_write_i64(slots, idx * 3 + 2, 0)
+            }
+        }
+        return 0
+    }
 }
 
 fn _ff_is_code_ext(rel: str) -> bool {
     return str_ends_with(rel, ".py") or str_ends_with(rel, ".ax") or str_ends_with(rel, ".js") or str_ends_with(rel, ".ts") or str_ends_with(rel, ".jsx") or str_ends_with(rel, ".tsx") or str_ends_with(rel, ".go") or str_ends_with(rel, ".rs") or str_ends_with(rel, ".java")
 }
 
-// Extract function/class/struct symbol outlines (`file:line kind name`) with 0 Python!
-fn ff_find_symbols(api: PxApi, target_path: str, kind_filter: str = "", limit: i64 = 300) -> str {
+// Extract function/class/struct symbol outlines (`file:line kind name`) with 0 per-line allocs + multi-core!
+fn ff_find_symbols_sc(api: PxApi, sc: i64, target_path: str, kind_filter: str = "", limit: i64 = 300) -> str {
     if limit <= 0 { return "" }
-    mut out := svec_new(32, 2048)
-    mut files := svec_new(16, 1024)
-    is_file := fs_is_file(target_path)
-    if is_file {
-        svec_push(mut files, path_basename(target_path))
-    } else {
-        gl := ff_glob(api, target_path, "**/*", false, 2000)
-        if str_len(gl) > 0 {
-            mut gp := 0
-            gn := str_len(gl)
-            while gp <= gn {
-                mut nl := str_find_byte(gl, 10, gp)
-                if nl < 0 { nl = gn }
-                item := str_slice(gl, gp, nl)
-                if _ff_is_code_ext(item) { svec_push(mut files, item) }
-                if nl >= gn { break }
-                gp = nl + 1
+    mut kf := 0
+    if str_eq(kind_filter, "function") { kf = 1 }
+    else if str_eq(kind_filter, "class") { kf = 2 }
+    else if str_len(kind_filter) > 0 { return "" }
+
+    (st_ex, st_dir, _, st_sz, _) := ff_stat_fast(api, sc, target_path)
+    if not st_ex { return "" }
+    if not st_dir {
+        mut out := db_new(2048)
+        rel := path_basename(target_path)
+        unsafe {
+            (fbuf, total_nr) := _ff_read_text_into_sc(api, sc, target_path as i64, str_len(target_path), st_sz, 33554432)
+            if fbuf != 0 and total_nr > 0 {
+                _ := _ff_scan_syms_buf(fbuf, total_nr, rel as i64, str_len(rel), kf, limit, mut out)
             }
+        }
+        return db_take_str(move out)
+    }
+
+    mut files := svec_new(32, 2048)
+    mut abs_files := svec_new(32, 4096)
+    gl := ff_glob_sc(api, sc, target_path, "**/*", false, 2000)
+    if str_len(gl) > 0 {
+        mut gp := 0
+        gn := str_len(gl)
+        while gp <= gn {
+            mut nl := str_find_byte(gl, 10, gp)
+            if nl < 0 { nl = gn }
+            item := str_slice(gl, gp, nl)
+            if _ff_is_code_ext(item) {
+                svec_push(mut files, item)
+                svec_push(mut abs_files, path_join(target_path, item))
+            }
+            if nl >= gn { break }
+            gp = nl + 1
         }
     }
 
     fc := svec_len(files)
-    mut fi := 0
-    while fi < fc and svec_len(out) < limit {
-        rel := svec_get(files, fi)
-        full := if is_file { target_path } else { path_join(target_path, rel) }
-        txt := fs_read_text(full) or ""
-        n := str_len(txt)
-        if n > 0 {
-            mut pos := 0
-            mut lineno := 1
-            while pos < n and svec_len(out) < limit {
-                mut nl := str_find_byte(txt, 10, pos)
-                if nl < 0 { nl = n }
-                line := str_slice(txt, pos, nl)
-                (k, nm) := _ff_match_sym_line(line)
-                if str_len(nm) > 0 and (str_len(kind_filter) == 0 or str_eq(k, kind_filter)) {
-                    svec_push(mut out, f"{rel}:{lineno} {k} {nm}")
+    mut out := db_new(4096)
+    mut cnt := 0
+    mut base_fi := 0
+
+    // Chunked parallel symbol scan: chunk 0 runs sequentially for instant early-stop without thread wake overhead!
+    while base_fi < fc and cnt < limit {
+        mut c_sz := if base_fi == 0 { 16 } else if base_fi < 64 { 32 } else { 128 }
+        if base_fi + c_sz > fc { c_sz = fc - base_fi }
+
+        mut ran_par := false
+        if base_fi > 0 and c_sz >= 12 {
+            unsafe {
+                abs_ptrs := mem_alloc_aligned(c_sz * 8)
+                abs_lens := mem_alloc_aligned(c_sz * 8)
+                rel_ptrs := mem_alloc_aligned(c_sz * 8)
+                rel_lens := mem_alloc_aligned(c_sz * 8)
+                slots := mem_alloc_aligned(c_sz * 3 * 8)
+                mem_set(slots, 0, c_sz * 3 * 8)
+                mut i := 0
+                while i < c_sz {
+                    ap := svec_get(abs_files, base_fi + i); rp := svec_get(files, base_fi + i)
+                    ptr_write_i64(abs_ptrs, i, ap as i64); ptr_write_i64(abs_lens, i, str_len(ap))
+                    ptr_write_i64(rel_ptrs, i, rp as i64); ptr_write_i64(rel_lens, i, str_len(rp))
+                    i += 1
                 }
-                lineno += 1
-                if nl >= n { break }
-                pos = nl + 1
+                jctx := mem_alloc_aligned(128)
+                ptr_write_i64(jctx, 0, api.f_mb); ptr_write_i64(jctx, 1, api.f_cfw)
+                ptr_write_i64(jctx, 2, api.f_gs); ptr_write_i64(jctx, 3, api.f_rf); ptr_write_i64(jctx, 4, api.f_close)
+                ptr_write_i64(jctx, 5, abs_ptrs); ptr_write_i64(jctx, 6, abs_lens)
+                ptr_write_i64(jctx, 7, rel_ptrs); ptr_write_i64(jctx, 8, rel_lens)
+                ptr_write_i64(jctx, 9, slots); ptr_write_i64(jctx, 10, kf); ptr_write_i64(jctx, 11, limit - cnt)
+                ran_par = par_dispatch(api, sc, fn_addr(_ff_sym_par_worker), jctx, c_sz)
+                if ran_par {
+                    i = 0
+                    while i < c_sz {
+                        sp := ptr_read_i64(slots, i * 3); sl := ptr_read_i64(slots, i * 3 + 1); scnt := ptr_read_i64(slots, i * 3 + 2)
+                        if cnt < limit and scnt > 0 {
+                            if cnt + scnt <= limit {
+                                if out.len > 0 and sl > 0 { db_push_byte(mut out, 10) }
+                                db_push_raw(mut out, sp, sl)
+                                cnt += scnt
+                            } else {
+                                need := limit - cnt
+                                mut pc := 0; mut tk := 0
+                                while tk < need and pc < sl {
+                                    nl_c := rxp_find_byte_avx2(sp, sl, pc, 10)
+                                    le_c := if nl_c < 0 { sl } else { nl_c }
+                                    if out.len > 0 { db_push_byte(mut out, 10) }
+                                    db_push_raw(mut out, sp + pc, le_c - pc)
+                                    tk += 1
+                                    if nl_c < 0 { break }
+                                    pc = nl_c + 1
+                                }
+                                cnt += tk
+                            }
+                        }
+                        if sp != 0 { mem_free_aligned(sp) }
+                        i += 1
+                    }
+                }
+                mem_free_aligned(jctx); mem_free_aligned(slots)
+                mem_free_aligned(rel_lens); mem_free_aligned(rel_ptrs)
+                mem_free_aligned(abs_lens); mem_free_aligned(abs_ptrs)
             }
         }
-        fi += 1
+
+        if not ran_par {
+            mut i := 0
+            while i < c_sz and cnt < limit {
+                rel := svec_get(files, base_fi + i)
+                full := svec_get(abs_files, base_fi + i)
+                unsafe {
+                    (fbuf, total_nr) := _ff_read_text_into_sc(api, sc, full as i64, str_len(full), -1, 33554432)
+                    if fbuf != 0 and total_nr > 0 {
+                        cnt += _ff_scan_syms_buf(fbuf, total_nr, rel as i64, str_len(rel), kf, limit - cnt, mut out)
+                    }
+                }
+                i += 1
+            }
+        }
+        base_fi += c_sz
     }
+    svec_free(move abs_files)
     svec_free(move files)
-    res := svec_join(out, "\n")
-    svec_free(move out)
-    return res
+    return db_take_str(move out)
+}
+
+fn ff_find_symbols(api: PxApi, target_path: str, kind_filter: str = "", limit: i64 = 300) -> str {
+    return ff_find_symbols_sc(api, wf_main_scratch(api), target_path, kind_filter, limit)
+}
+
+// --- Streaming AVX2 `ff_head_tail` (O(1) RAM chunked head & backward-seek tail!) ---
+
+fn ff_head_tail_sc(api: PxApi, sc: i64, full: str, n_lines: i64, is_tail: bool) -> str ! i64 {
+    if api.f_cfw == 0 or api.f_rf == 0 or api.f_gs == 0 { return err(500) }
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        fsize_box := ptr_read_i64(sc, 1)
+        nread_box := ptr_read_i64(sc, 2)
+        wbuf := ptr_read_i64(sc, 4)
+
+        hf := _ff_open_ro_raw(api, av, wbuf, full as i64, str_len(full))
+        if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return err(404) }
+        if n_lines <= 0 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return ok("")
+        }
+        ptr_write_i64(fsize_box, 0, 0)
+        ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fsize_box)
+        ok_sz := (c_call_v(api.f_gs, 2, av) & 0xFFFFFFFF) != 0
+        fsz := if ok_sz { ptr_read_i64(fsize_box, 0) } else { -1 }
+        if fsz <= 0 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return if ok_sz { ok("") } else { err(404) }
+        }
+
+        mut out := db_new(4096)
+        cbuf := wf_scratch_ensure_fbuf(sc, 65536)
+        if not is_tail {
+            mut rem := n_lines
+            while rem > 0 {
+                ptr_write_i64(nread_box, 0, 0)
+                ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, cbuf); ptr_write_i64(av, 2, 65536)
+                ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+                ok_r := (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) != 0
+                nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                if not ok_r or nr <= 0 { break }
+                mut pos := 0
+                while pos < nr and rem > 0 {
+                    nl := rxp_find_byte_avx2(cbuf, nr, pos, 10)
+                    if nl < 0 {
+                        db_push_raw(mut out, cbuf + pos, nr - pos)
+                        pos = nr
+                    } else {
+                        db_push_raw(mut out, cbuf + pos, nl + 1 - pos)
+                        pos = nl + 1
+                        rem -= 1
+                    }
+                }
+            }
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return ok(db_take_str(move out))
+        }
+
+        // Tail mode: backward chunk seek via SetFilePointerEx + AVX2 newline count!
+        mut win_start := fsz
+        mut seen_nl := 0
+        mut skipped_last_nl := false
+        if api.f_sfp != 0 and fsz > 65536 {
+            while win_start > 0 and seen_nl <= n_lines {
+                chunk_len := if win_start > 65536 { 65536 } else { win_start }
+                win_start -= chunk_len
+                ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, win_start); ptr_write_i64(av, 2, 0); ptr_write_i64(av, 3, 0) // FILE_BEGIN=0
+                _ := c_call_v(api.f_sfp, 4, av)
+                ptr_write_i64(nread_box, 0, 0)
+                ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, cbuf); ptr_write_i64(av, 2, chunk_len)
+                ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+                if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+                nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                if nr <= 0 { break }
+                mut eff_end := nr
+                if not skipped_last_nl {
+                    skipped_last_nl = true
+                    if eff_end > 0 and ptr_read_u8(cbuf, eff_end - 1) == 10 { eff_end -= 1 }
+                }
+                seen_nl += rxp_count_nl_avx2(cbuf, 0, eff_end)
+            }
+            // Seek to `win_start` and read `[win_start, fsz)` once
+            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, win_start); ptr_write_i64(av, 2, 0); ptr_write_i64(av, 3, 0)
+            _ := c_call_v(api.f_sfp, 4, av)
+        } else {
+            win_start = 0
+        }
+
+        tail_bytes := fsz - win_start
+        if tail_bytes > 67108864 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            db_free(move out)
+            return err(413)
+        }
+        tbuf := wf_scratch_ensure_fbuf(sc, tail_bytes + 64)
+        mut got := 0
+        while got < tail_bytes {
+            ptr_write_i64(nread_box, 0, 0)
+            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, tbuf + got); ptr_write_i64(av, 2, tail_bytes - got)
+            ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+            if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+            nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+            if nr <= 0 { break }
+            got += nr
+        }
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+
+        mut start_off := 0
+        if got > 0 {
+            mut hi := got
+            if ptr_read_u8(tbuf, hi - 1) == 10 { hi -= 1 }
+            mut need := n_lines
+            while need > 0 and hi > 0 {
+                prev := rxp_rfind_nl_avx2(tbuf, 0, hi)
+                if prev < 0 { start_off = 0; break }
+                need -= 1
+                if need == 0 { start_off = prev + 1; break }
+                hi = prev
+            }
+            db_push_raw(mut out, tbuf + start_off, got - start_off)
+        }
+        return ok(db_take_str(move out))
+    }
+}
+
+fn ff_head_tail(api: PxApi, full: str, n_lines: i64, is_tail: bool) -> str ! i64 {
+    return ff_head_tail_sc(api, wf_main_scratch(api), full, n_lines, is_tail)
+}
+
+// --- Zero-Per-Line-Alloc AVX2 `ff_read_slice` (matches `tk_read` contract 100%!) ---
+
+fn ff_read_slice_sc(api: PxApi, sc: i64, full: str, start_line: i64 = 1, end_line: i64 = 0, numbered: bool = false, max_chars: i64 = 50000) -> str ! i64 {
+    if start_line < 1 { return err(400) }
+    if end_line > 0 and end_line < start_line { return err(400) }
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        fsize_box := ptr_read_i64(sc, 1)
+        nread_box := ptr_read_i64(sc, 2)
+        wbuf := ptr_read_i64(sc, 4)
+
+        hf := _ff_open_ro_raw(api, av, wbuf, full as i64, str_len(full))
+        if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return err(404) }
+        ptr_write_i64(fsize_box, 0, 0)
+        ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fsize_box)
+        ok_sz := (c_call_v(api.f_gs, 2, av) & 0xFFFFFFFF) != 0
+        fsz := if ok_sz { ptr_read_i64(fsize_box, 0) } else { -1 }
+        if not ok_sz or fsz < 0 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return err(404)
+        }
+        if fsz > 67108864 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return err(413)
+        }
+        if fsz == 0 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return ok("")
+        }
+
+        // Fast streaming early-stop for bounded `end_line` on large files (>256KB)
+        mut total_nr := 0
+        mut fbuf := wf_scratch_ensure_fbuf(sc, if end_line > 0 and fsz > 262144 { 262144 } else { fsz + 64 })
+        if fbuf == 0 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return err(500)
+        }
+        if end_line > 0 and fsz > 262144 {
+            mut nl_seen := 0
+            while total_nr < fsz and nl_seen < end_line {
+                fbuf = wf_scratch_grow_fbuf(sc, total_nr, total_nr + 65536 + 64)
+                if fbuf == 0 { break }
+                rem := fsz - total_nr
+                req := if rem > 65536 { 65536 } else { rem }
+                ptr_write_i64(nread_box, 0, 0)
+                ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf + total_nr); ptr_write_i64(av, 2, req)
+                ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+                if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+                nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                if nr <= 0 { break }
+                nl_seen += rxp_count_nl_avx2(fbuf, total_nr, total_nr + nr)
+                total_nr += nr
+            }
+        } else {
+            while total_nr < fsz {
+                rem := fsz - total_nr
+                req := if rem > 16777216 { 16777216 } else { rem }
+                ptr_write_i64(nread_box, 0, 0)
+                ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf + total_nr); ptr_write_i64(av, 2, req)
+                ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+                if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+                nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+                if nr <= 0 { break }
+                total_nr += nr
+            }
+        }
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+
+        if start_line == 1 and end_line == 0 and not numbered {
+            mut raw_db := db_new(total_nr + 4)
+            db_push_raw(mut raw_db, fbuf, total_nr)
+            s := db_take_str(move raw_db)
+            return ok(jx_truncate_utf8(s, max_chars))
+        }
+
+        // Skip to `start_line` via AVX2
+        mut pos := 0
+        mut lno := 1
+        while lno < start_line and pos < total_nr {
+            nl := rxp_find_byte_avx2(fbuf, total_nr, pos, 10)
+            if nl < 0 { pos = total_nr; break }
+            pos = nl + 1
+            lno += 1
+        }
+        mut out := db_new(4096)
+        mut emitted := 0
+        while pos < total_nr {
+            if end_line > 0 and lno > end_line { break }
+            nl := rxp_find_byte_avx2(fbuf, total_nr, pos, 10)
+            le := if nl < 0 { total_nr } else { nl }
+            mut ce := le
+            if ce > pos and ptr_read_u8(fbuf, ce - 1) == 13 { ce -= 1 }
+            if emitted > 0 { db_push_byte(mut out, 10) }
+            if numbered {
+                db_push_i64(mut out, lno)
+                db_push_str(mut out, ": ")
+            }
+            db_push_raw(mut out, fbuf + pos, ce - pos)
+            emitted += 1
+            lno += 1
+            if nl < 0 { break }
+            pos = nl + 1
+        }
+        return ok(jx_truncate_utf8(db_take_str(move out), max_chars))
+    }
+}
+
+fn ff_read_slice(api: PxApi, full: str, start_line: i64 = 1, end_line: i64 = 0, numbered: bool = false, max_chars: i64 = 50000) -> str ! i64 {
+    return ff_read_slice_sc(api, wf_main_scratch(api), full, start_line, end_line, numbered, max_chars)
+}
+
+// --- Zero-Alloc Native `stat`, `ls`, `tree`, and 1-Pass AVX2 `edit` / `multi_edit` ---
+
+// Zero-alloc cached GetFileAttributesExW -> `(exists, is_dir, is_sym, size, mtime_ns)`
+fn ff_stat_fast(api: PxApi, sc: i64, full: str) -> (bool, bool, bool, i64, i64) {
+    if str_len(full) == 0 { return (false, false, false, 0, 0) }
+    if api.f_gfaex == 0 {
+        st := shutil_stat(full)
+        return (st.exists, st.is_dir, st.is_symlink, st.size, st.mtime_ns)
+    }
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        info := ptr_read_i64(sc, 3)
+        wbuf := ptr_read_i64(sc, 4)
+        _ := _ff_to_wide(api.f_mb, av, full, wbuf, 4096)
+        ok_q := (ffi_call3(api.f_gfaex, wbuf, 0, info) & 0xFFFFFFFF) != 0
+        if not ok_q { return (false, false, false, 0, 0) }
+        attrs := ffi_read_u32_le(info, 0)
+        ft_lo := ffi_read_u32_le(info, 20)
+        ft_hi := ffi_read_u32_le(info, 24)
+        sz_hi := ffi_read_u32_le(info, 28)
+        sz_lo := ffi_read_u32_le(info, 32)
+        is_dir := (attrs & 0x10) != 0
+        is_sym := (attrs & 0x400) != 0
+        fsize := (sz_hi << 32) | (sz_lo & 0xFFFFFFFF)
+        ft := (ft_hi << 32) | (ft_lo & 0xFFFFFFFF)
+        mut mns := 0
+        if ft > 116444736000000000 { mns = (ft - 116444736000000000) * 100 }
+        return (true, is_dir, is_sym, fsize, mns)
+    }
+}
+
+fn ff_stat_sc(api: PxApi, sc: i64, full: str) -> str {
+    (ex, is_dir, _, sz, mns) := ff_stat_fast(api, sc, full)
+    if not ex { return f"missing: {full}" }
+    kind := if is_dir { "dir" } else { "file" }
+    return f"{kind} size={sz} mtime_ns={mns} path={full}"
+}
+
+// Single-pass FindFirstFileExW directory listing (0 redundant GetFileAttributesExW syscalls, exact `tk_ls` order & format!)
+fn ff_ls_sc(api: PxApi, sc: i64, root: str, include_hidden: bool = false, limit: i64 = 500) -> str {
+    if limit <= 0 or api.f_ff == 0 or api.f_fn == 0 or api.f_fc == 0 { return "" }
+    mut entries := svec_new(32, 2048)
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        fdata := ptr_read_i64(sc, 3)
+        wbuf := ptr_read_i64(sc, 4)
+        nbuf := ptr_read_i64(sc, 5)
+        pdir := f"{root}\\*"
+        _ := _ff_to_wide(api.f_mb, av, pdir, wbuf, 4096)
+        hf := _ff_find_first(api, av, wbuf, fdata)
+        if hf != -1 and hf != 0xFFFFFFFFFFFFFFFF {
+            mut more := true
+            mut guard := 0
+            while more and guard < 200000 {
+                nl := _ff_from_wide(api.f_wc, av, fdata + 44, nbuf, 4096)
+                attrs := ffi_read_u32_le(fdata, 0)
+                sz_hi := ffi_read_u32_le(fdata, 28)
+                sz_lo := ffi_read_u32_le(fdata, 32)
+                fsz := (sz_hi << 32) | (sz_lo & 0xFFFFFFFF)
+                ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fdata)
+                more = (c_call_v(api.f_fn, 2, av) & 0xFFFFFFFF) != 0
+                guard += 1
+
+                is_dot := (nl == 1 and ptr_read_u8(nbuf, 0) == 46) or (nl == 2 and ptr_read_u8(nbuf, 0) == 46 and ptr_read_u8(nbuf, 1) == 46)
+                if nl <= 0 or is_dot { continue }
+                if not include_hidden and ptr_read_u8(nbuf, 0) == 46 { continue }
+                is_dir := (attrs & 0x10) != 0
+                if is_dir {
+                    if not _ff_is_ignored_dir(nbuf, nl) {
+                        nm := ffi_read_cstr(nbuf, nl)
+                        // `\t` (ASCII 9 < all valid filename chars >= 32) guarantees exact sort order by raw `nm`!
+                        svec_push(mut entries, f"{nm}\t/")
+                    }
+                } else {
+                    nm := ffi_read_cstr(nbuf, nl)
+                    svec_push(mut entries, f"{nm}\t ({fsz} B)")
+                }
+            }
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_fc, 1, av)
+        }
+    }
+    svec_sort(entries)
+    n := svec_len(entries)
+    take := if n > limit { limit } else { n }
+    mut out := db_new(take * 32 + 64)
+    mut i := 0
+    while i < take {
+        it := svec_get(entries, i)
+        if i > 0 { db_push_byte(mut out, 10) }
+        tab := str_find_byte(it, 9, 0)
+        if tab >= 0 {
+            unsafe {
+                ip := it as i64
+                db_push_raw(mut out, ip, tab)
+                db_push_raw(mut out, ip + tab + 1, str_len(it) - tab - 1)
+            }
+        } else {
+            db_push_str(mut out, it)
+        }
+        i += 1
+    }
+    svec_free(move entries)
+    return db_take_str(move out)
+}
+
+unsafe fn _ff_tree_rec(
+    api: PxApi,
+    sc: i64,
+    cur_dir: str,
+    prefix: str,
+    cur_depth: i64,
+    max_depth: i64,
+    include_hidden: bool,
+    limit: i64,
+    state_p: i64,
+    mut out: DynBuf
+) {
+    if cur_depth > max_depth or ptr_read_i64(state_p, 1) != 0 { return }
+    av := ptr_read_i64(sc, 0)
+    fdata := ptr_read_i64(sc, 3)
+    wbuf := ptr_read_i64(sc, 4)
+    nbuf := ptr_read_i64(sc, 5)
+    pdir := f"{cur_dir}\\*"
+    _ := _ff_to_wide(api.f_mb, av, pdir, wbuf, 4096)
+    hf := _ff_find_first(api, av, wbuf, fdata)
+    if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return }
+
+    mut dirs := svec_new(16, 256)
+    mut files := svec_new(32, 512)
+    mut more := true
+    mut guard := 0
+    while more and guard < 100000 {
+        nl := _ff_from_wide(api.f_wc, av, fdata + 44, nbuf, 4096)
+        attrs := ffi_read_u32_le(fdata, 0)
+        ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fdata)
+        more = (c_call_v(api.f_fn, 2, av) & 0xFFFFFFFF) != 0
+        guard += 1
+
+        is_dot := (nl == 1 and ptr_read_u8(nbuf, 0) == 46) or (nl == 2 and ptr_read_u8(nbuf, 0) == 46 and ptr_read_u8(nbuf, 1) == 46)
+        if nl <= 0 or is_dot { continue }
+        if not include_hidden and ptr_read_u8(nbuf, 0) == 46 { continue }
+        is_dir := (attrs & 0x10) != 0
+        is_rep := (attrs & 0x400) != 0
+        if not is_rep {
+            if is_dir {
+                if not _ff_is_ignored_dir(nbuf, nl) { svec_push(mut dirs, ffi_read_cstr(nbuf, nl)) }
+            } else {
+                svec_push(mut files, ffi_read_cstr(nbuf, nl))
+            }
+        }
+    }
+    ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_fc, 1, av)
+
+    svec_sort(dirs)
+    svec_sort(files)
+    nd := svec_len(dirs)
+    nf := svec_len(files)
+    total := nd + nf
+    mut idx := 0
+    while idx < total {
+        cnt := ptr_read_i64(state_p, 0)
+        if cnt >= limit {
+            ptr_write_i64(state_p, 1, 1)
+            break
+        }
+        ptr_write_i64(state_p, 0, cnt + 1)
+        is_last := idx == total - 1
+        db_push_byte(mut out, 10)
+        db_push_str(mut out, prefix)
+        db_push_str(mut out, if is_last { "`-- " } else { "|-- " })
+        if idx < nd {
+            dn := svec_get(dirs, idx)
+            db_push_str(mut out, dn)
+            db_push_byte(mut out, 47)
+            if cur_depth < max_depth {
+                ext := if is_last { "    " } else { "|   " }
+                _ff_tree_rec(api, sc, f"{cur_dir}\\{dn}", prefix + ext, cur_depth + 1, max_depth, include_hidden, limit, state_p, mut out)
+            }
+        } else {
+            db_push_str(mut out, svec_get(files, idx - nd))
+        }
+        idx += 1
+    }
+    svec_free(move dirs)
+    svec_free(move files)
+}
+
+// Fast native FindFirstFileExW recursive ASCII tree (exact `glob_tree` format, single DynBuf, 0 LoadLibrary/ffi_wstr churn!)
+fn ff_tree_sc(api: PxApi, sc: i64, root: str, max_depth: i64 = 3, include_hidden: bool = false, limit: i64 = 300) -> str {
+    bn := path_basename(root)
+    mut out := db_new(2048)
+    db_push_str(mut out, if str_len(bn) > 0 { bn } else { root })
+    if api.f_ff == 0 or api.f_fn == 0 or api.f_fc == 0 { return db_take_str(move out) }
+    unsafe {
+        state_p := mem_alloc_aligned(16)
+        ptr_write_i64(state_p, 0, 0)
+        ptr_write_i64(state_p, 1, 0)
+        _ff_tree_rec(api, sc, root, "", 1, max_depth, include_hidden, limit, state_p, mut out)
+        trunc := ptr_read_i64(state_p, 1) != 0
+        mem_free_aligned(state_p)
+        if trunc {
+            db_push_str(mut out, f"\n... [truncated at {limit} entries]")
+        }
+    }
+    return db_take_str(move out)
+}
+
+// Exact raw file reader into owned string (for edit / multi_edit — preserves exact bytes & CRLF!)
+fn _ff_read_exact_sc(api: PxApi, sc: i64, full: str, max_bytes: i64 = 33554432) -> str ! i64 {
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        fsize_box := ptr_read_i64(sc, 1)
+        nread_box := ptr_read_i64(sc, 2)
+        wbuf := ptr_read_i64(sc, 4)
+        hf := _ff_open_ro_raw(api, av, wbuf, full as i64, str_len(full))
+        if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return err(404) }
+        ptr_write_i64(fsize_box, 0, 0)
+        ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fsize_box)
+        ok_sz := (c_call_v(api.f_gs, 2, av) & 0xFFFFFFFF) != 0
+        fsz := if ok_sz { ptr_read_i64(fsize_box, 0) } else { -1 }
+        if not ok_sz or fsz < 0 or fsz > max_bytes {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return err(if fsz > max_bytes { 413 } else { 404 })
+        }
+        if fsz == 0 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return ok("")
+        }
+        fbuf := wf_scratch_ensure_fbuf(sc, fsz + 64)
+        if fbuf == 0 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return err(500)
+        }
+        mut total_nr := 0
+        while total_nr < fsz {
+            rem := fsz - total_nr
+            req := if rem > 16777216 { 16777216 } else { rem }
+            ptr_write_i64(nread_box, 0, 0)
+            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf + total_nr); ptr_write_i64(av, 2, req)
+            ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+            if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+            nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+            if nr <= 0 { break }
+            total_nr += nr
+        }
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        mut db := db_new(total_nr + 4)
+        db_push_raw(mut db, fbuf, total_nr)
+        return ok(db_take_str(move db))
+    }
+}
+
+// Single-pass AVX2 exact-match edit in memory -> `(err_code, new_text, repl_count)`
+fn _ff_apply_edit_avx2(src: str, old_s: str, new_s: str, replace_all: bool, expected_count: i64) -> (i64, str, i64) {
+    slen := str_len(src)
+    olen := str_len(old_s)
+    nlen := str_len(new_s)
+    if olen == 0 { return (400, "", 0) }
+    mut offs_cap := 16
+    mut offs := ibuf_new(offs_cap)
+    unsafe {
+        sp := src as i64
+        op := old_s as i64
+        mut pos := 0
+        while pos + olen <= slen {
+            m := rxp_find_substr_avx2(sp, slen, pos, op, olen, false)
+            if m < 0 { break }
+            if ibuf_len(offs) >= offs_cap {
+                ncap := offs_cap * 2
+                n_offs := ibuf_new(ncap)
+                mut k := 0
+                while k < ibuf_len(offs) { ibuf_push(n_offs, ibuf_get(offs, k)); k += 1 }
+                buf_free(move offs)
+                offs = n_offs
+                offs_cap = ncap
+            }
+            ibuf_push(offs, m)
+            if not replace_all and expected_count < 0 and ibuf_len(offs) >= 2 {
+                c_amb := ibuf_len(offs)
+                buf_free(move offs)
+                return (409, "", c_amb)
+            }
+            pos = m + olen
+        }
+        cnt := ibuf_len(offs)
+        if cnt == 0 {
+            buf_free(move offs)
+            return (404, "", 0)
+        }
+        if expected_count >= 0 {
+            if cnt != expected_count {
+                buf_free(move offs)
+                return (409, "", cnt)
+            }
+        } else if cnt > 1 and not replace_all {
+            buf_free(move offs)
+            return (409, "", cnt)
+        }
+        mut cap := slen + cnt * (nlen - olen) + 16
+        if cap < 32 { cap = 32 }
+        mut db := db_new(cap)
+        np := new_s as i64
+        mut prev := 0
+        mut i := 0
+        while i < cnt {
+            m := ibuf_get(offs, i)
+            if m > prev { db_push_raw(mut db, sp + prev, m - prev) }
+            if nlen > 0 { db_push_raw(mut db, np, nlen) }
+            prev = m + olen
+            i += 1
+        }
+        if prev < slen { db_push_raw(mut db, sp + prev, slen - prev) }
+        buf_free(move offs)
+        return (0, db_take_str(move db), cnt)
+    }
+}
+
+// Zero-copy Win32 UTF-16LE atomic write (CWE-377 CSPRNG nonce + CREATE_NEW + direct WriteFile + MoveFileExW)
+fn ff_write_atomic_sc(api: PxApi, sc: i64, full: str, content: str) -> bool {
+    if str_len(full) == 0 or str_len(full) > 4000 or str_find_byte(full, 0, 0) >= 0 { return false }
+    if api.f_cfw == 0 or api.f_wf == 0 or api.f_close == 0 or api.f_mv == 0 {
+        return shutil_atomic_write(full, content)
+    }
+    b := os_csprng_bytes(8) or return shutil_atomic_write(full, content)
+    if buf_len(b) != 8 { buf_free(move b); return shutil_atomic_write(full, content) }
+    mut hdb := db_new(20)
+    mut hi := 0
+    while hi < 8 {
+        v := buf_get(b, hi) & 255
+        n1 := (v >> 4) & 15
+        n2 := v & 15
+        db_push_byte(mut hdb, if n1 < 10 { 48 + n1 } else { 87 + n1 })
+        db_push_byte(mut hdb, if n2 < 10 { 48 + n2 } else { 87 + n2 })
+        hi += 1
+    }
+    buf_free(move b)
+    tok := db_take_str(move hdb)
+    tmp := f"{full}.tmp.{tok}"
+
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        nw_box := ptr_read_i64(sc, 2)
+        wbuf := ptr_read_i64(sc, 4)
+        _ := _ff_to_wide(api.f_mb, av, tmp, wbuf, 4096)
+        ptr_write_i64(av, 0, wbuf)
+        ptr_write_i64(av, 1, 0x40000000) // GENERIC_WRITE
+        ptr_write_i64(av, 2, 0)
+        ptr_write_i64(av, 3, 0)
+        ptr_write_i64(av, 4, 1)          // CREATE_NEW (CWE-377 race-safe)
+        ptr_write_i64(av, 5, 0x80)       // FILE_ATTRIBUTE_NORMAL
+        ptr_write_i64(av, 6, 0)
+        hf := c_call_v(api.f_cfw, 7, av)
+        if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return false }
+
+        n := str_len(content)
+        mut ok_w := true
+        if n > 0 {
+            cp := content as i64
+            mut sent := 0
+            while sent < n {
+                rem := n - sent
+                req := if rem > 16777216 { 16777216 } else { rem }
+                ptr_write_i64(nw_box, 0, 0)
+                ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, cp + sent); ptr_write_i64(av, 2, req)
+                ptr_write_i64(av, 3, nw_box); ptr_write_i64(av, 4, 0)
+                if (c_call_v(api.f_wf, 5, av) & 0xFFFFFFFF) == 0 { ok_w = false; break }
+                nw := ptr_read_i64(nw_box, 0) & 0xFFFFFFFF
+                if nw <= 0 { ok_w = false; break }
+                sent += nw
+            }
+        }
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        if not ok_w {
+            if api.f_del != 0 { _ := ffi_call1(api.f_del, wbuf) }
+            return false
+        }
+
+        // MoveFileExW(tmp, full, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED = 3)
+        // Use wbuf[0..4095] for tmp (already encoded!) and second half (or temp wide) for dst
+        w_dst := mem_alloc_aligned((str_len(full) + 4) * 2 + 16)
+        if w_dst == 0 {
+            if api.f_del != 0 { _ := ffi_call1(api.f_del, wbuf) }
+            return false
+        }
+        _ := _ff_to_wide(api.f_mb, av, full, w_dst, str_len(full) + 4)
+        ok_mv := (ffi_call3(api.f_mv, wbuf, w_dst, 3) & 0xFFFFFFFF) != 0
+        mem_free_aligned(w_dst)
+        if not ok_mv and api.f_del != 0 { _ := ffi_call1(api.f_del, wbuf) }
+        return ok_mv
+    }
+}
+
+// O(len(content)) Win32 UTF-16LE file write or true kernel FILE_APPEND_DATA append (never reads existing file!)
+fn ff_write_sc(api: PxApi, sc: i64, full: str, content: str, create_dirs: bool = true, append: bool = false) -> (bool, str) {
+    if str_len(full) == 0 or str_len(full) > 4000 or str_find_byte(full, 0, 0) >= 0 {
+        return (false, f"Invalid path: {full}")
+    }
+    if create_dirs {
+        par := path_dirname(full)
+        if str_len(par) > 0 and not str_eq(par, ".") {
+            (ex_p, dir_p, _, _, _) := ff_stat_fast(api, sc, par)
+            if not (ex_p and dir_p) { _ := shutil_mkdir_all(par) }
+        }
+    }
+    mut ok_io := false
+    if append {
+        if api.f_cfw != 0 and api.f_wf != 0 and api.f_close != 0 {
+            unsafe {
+                av := ptr_read_i64(sc, 0)
+                nw_box := ptr_read_i64(sc, 2)
+                wbuf := ptr_read_i64(sc, 4)
+                _ := _ff_to_wide(api.f_mb, av, full, wbuf, 4096)
+                ptr_write_i64(av, 0, wbuf)
+                ptr_write_i64(av, 1, 4)          // FILE_APPEND_DATA (true O(1) kernel append!)
+                ptr_write_i64(av, 2, 7)          // FILE_SHARE_R|W|D
+                ptr_write_i64(av, 3, 0)
+                ptr_write_i64(av, 4, 4)          // OPEN_ALWAYS
+                ptr_write_i64(av, 5, 0x80)
+                ptr_write_i64(av, 6, 0)
+                hf := c_call_v(api.f_cfw, 7, av)
+                if hf != -1 and hf != 0xFFFFFFFFFFFFFFFF {
+                    n := str_len(content)
+                    ok_io = true
+                    if n > 0 {
+                        cp := content as i64
+                        mut sent := 0
+                        while sent < n {
+                            rem := n - sent
+                            req := if rem > 16777216 { 16777216 } else { rem }
+                            ptr_write_i64(nw_box, 0, 0)
+                            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, cp + sent); ptr_write_i64(av, 2, req)
+                            ptr_write_i64(av, 3, nw_box); ptr_write_i64(av, 4, 0)
+                            if (c_call_v(api.f_wf, 5, av) & 0xFFFFFFFF) == 0 { ok_io = false; break }
+                            nw := ptr_read_i64(nw_box, 0) & 0xFFFFFFFF
+                            if nw <= 0 { ok_io = false; break }
+                            sent += nw
+                        }
+                    }
+                    ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+                }
+            }
+        } else {
+            ok_io = fs_append_text(full, content)
+        }
+    } else {
+        ok_io = ff_write_atomic_sc(api, sc, full, content)
+    }
+    if not ok_io { return (false, f"write failed: {full}") }
+
+    n := str_len(content)
+    mut lines := 0
+    if n > 0 {
+        unsafe { lines = rxp_count_nl_avx2(content as i64, 0, n) }
+        if str_byte(content, n - 1) != 10 { lines += 1 }
+    }
+    mut db := db_new(str_len(full) + 128)
+    db_push_byte(mut db, 123)
+    jx_kv_str(mut db, "path", full)
+    jx_kv_i64(mut db, "bytes", n)
+    jx_kv_i64(mut db, "lines", lines)
+    jx_kv_str(mut db, "mode", if append { "append" } else { "write" })
+    db_push_byte(mut db, 125)
+    return (true, db_take_str(move db))
+}
+
+// 1-pass AVX2 safe atomic edit (rejects missing=404 or ambiguous=409, atomic write, optional unified diff)
+fn ff_edit_sc(api: PxApi, sc: i64, full: str, old_s: str, new_s: str, replace_all: bool = false, expected_count: i64 = -1, show_diff: bool = false) -> (bool, str) {
+    before := _ff_read_exact_sc(api, sc, full, 33554432) or return (false, f"Edit failed (cannot read): {full}")
+    (ec, after, repls) := _ff_apply_edit_avx2(before, old_s, new_s, replace_all, expected_count)
+    if ec == 404 { return (false, f"Edit failed (target not found): {full}") }
+    if ec == 409 { return (false, f"Edit failed (ambiguous/count mismatch, found {repls}): {full}") }
+    if ec != 0 { return (false, f"Edit failed (invalid arguments): {full}") }
+    if not ff_write_atomic_sc(api, sc, full, after) { return (false, f"Edit failed (atomic write error): {full}") }
+    if show_diff {
+        if str_eq(before, after) { return (true, "") }
+        bn := path_basename(full)
+        return (true, diff_unified(before, after, "a/" + bn, "b/" + bn, 3))
+    }
+    return (true, f"OK: {repls} replacement(s) in {full}")
+}
+
+// Atomic all-or-nothing AVX2 multi-edit from JSON array `[{"old":"...","new":"...","replace_all":false,"expected_count":N}]`
+fn ff_multi_edit_sc(api: PxApi, sc: i64, full: str, edits_json: str, show_diff: bool = false) -> (bool, str) {
+    p0 := jx_skip_ws(edits_json, 0)
+    if p0 >= str_len(edits_json) or str_byte(edits_json, p0) != 91 {
+        return (false, f"multi_edit failed ('edits' must be a JSON array): {full}")
+    }
+    before := _ff_read_exact_sc(api, sc, full, 33554432) or return (false, f"multi_edit failed (cannot read): {full}")
+    mut items := jx_arr_items(edits_json)
+    ic := svec_len(items)
+    if ic == 0 {
+        svec_free(move items)
+        return (true, f"OK: 0 edit(s), 0 replacement(s) in {full}")
+    }
+    mut cur_text := before
+    mut total_repls := 0
+    mut i := 0
+    while i < ic {
+        it := svec_get(items, i)
+        o_raw := jx_obj_get_raw(it, "old")
+        n_raw := jx_obj_get_raw(it, "new")
+        if str_len(o_raw) < 2 or str_byte(o_raw, 0) != 34 or str_len(n_raw) < 2 or str_byte(n_raw, 0) != 34 {
+            svec_free(move items)
+            return (false, f"multi_edit failed (edit #{i} missing string 'old'/'new'): {full}")
+        }
+        old_s := jx_unquote(o_raw)
+        new_s := jx_unquote(n_raw)
+        ra := jx_obj_get_bool(it, "replace_all", false)
+        exp_c := jx_obj_get_i64(it, "expected_count", -1)
+        (ec, next_txt, rcnt) := _ff_apply_edit_avx2(cur_text, old_s, new_s, ra, exp_c)
+        if ec != 0 {
+            svec_free(move items)
+            return (false, f"multi_edit failed at edit #{i} (err={ec}, found={rcnt}): {full}")
+        }
+        cur_text = next_txt
+        total_repls += rcnt
+        i += 1
+    }
+    svec_free(move items)
+    if not ff_write_atomic_sc(api, sc, full, cur_text) { return (false, f"multi_edit failed (atomic write error): {full}") }
+    if show_diff {
+        if str_eq(before, cur_text) { return (true, "") }
+        bn := path_basename(full)
+        return (true, diff_unified(before, cur_text, "a/" + bn, "b/" + bn, 3))
+    }
+    return (true, f"OK: {ic} edit(s), {total_repls} replacement(s) in {full}")
 }

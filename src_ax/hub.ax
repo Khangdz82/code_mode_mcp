@@ -222,15 +222,15 @@ fn hb_new(api: PxApi, self_exe: str, self_py: str) -> HbHub {
         srv_transports = svec_new(16, 256),
         srv_tools_json = svec_new(16, 8192),
         srv_session_ids = svec_new(16, 256),
-        srv_connected = ibuf_new(32),
-        srv_cached = ibuf_new(32),
-        proc_pid = ibuf_new(32),
-        proc_h = ibuf_new(32),
-        proc_in_w = ibuf_new(32),
-        proc_out_r = ibuf_new(32),
-        proc_rb_ptr = ibuf_new(32),
-        proc_rb_len = ibuf_new(32),
-        proc_rb_cap = ibuf_new(32),
+        srv_connected = ibuf_new(128),
+        srv_cached = ibuf_new(128),
+        proc_pid = ibuf_new(128),
+        proc_h = ibuf_new(128),
+        proc_in_w = ibuf_new(128),
+        proc_out_r = ibuf_new(128),
+        proc_rb_ptr = ibuf_new(128),
+        proc_rb_len = ibuf_new(128),
+        proc_rb_cap = ibuf_new(128),
         rpc_seq = 1
     )
 }
@@ -412,22 +412,19 @@ fn _hb_idx_is_alive(hub: HbHub, idx: i64) -> bool {
     return rc == 258
 }
 
-fn _hb_idx_write_line(hub: HbHub, idx: i64, line: str) -> bool {
+fn _hb_idx_write_buf(hub: HbHub, idx: i64, ptr: i64, len: i64) -> bool {
     h_in := ibuf_get(hub.proc_in_w, idx)
     if h_in == 0 { return false }
-    mut db := db_new(str_len(line) + 4)
-    db_push_str(mut db, line)
-    db_push_byte(mut db, 10)
-    nw_box := ffi_alloc(16)
-    av := ffi_alloc(64)
+    nw_box := hub.api.s_box1
+    av := hub.api.s_av
     mut sent := 0
     mut ok_all := true
-    while sent < db.len {
+    while sent < len {
         unsafe {
             ptr_write_i64(nw_box, 0, 0)
             ptr_write_i64(av, 0, h_in)
-            ptr_write_i64(av, 1, db.ptr + sent)
-            ptr_write_i64(av, 2, db.len - sent)
+            ptr_write_i64(av, 1, ptr + sent)
+            ptr_write_i64(av, 2, len - sent)
             ptr_write_i64(av, 3, nw_box)
             ptr_write_i64(av, 4, 0)
             ok_w := (c_call_v(hub.api.f_wf, 5, av) & 0xFFFFFFFF) != 0
@@ -436,8 +433,22 @@ fn _hb_idx_write_line(hub: HbHub, idx: i64, line: str) -> bool {
             sent += nw
         }
     }
-    ffi_free(av)
-    ffi_free(nw_box)
+    return ok_all
+}
+
+fn _hb_idx_write_line(hub: HbHub, idx: i64, line: str) -> bool {
+    n := str_len(line)
+    if n + 1 <= 65536 and hub.api.s_chunk != 0 {
+        unsafe {
+            if n > 0 { mem_copy(hub.api.s_chunk, line as i64, n) }
+            ptr_write_u8(hub.api.s_chunk, n, 10)
+            return _hb_idx_write_buf(hub, idx, hub.api.s_chunk, n + 1)
+        }
+    }
+    mut db := db_new(n + 4)
+    db_push_str(mut db, line)
+    db_push_byte(mut db, 10)
+    ok_all := _hb_idx_write_buf(hub, idx, db.ptr, db.len)
     db_free(move db)
     return ok_all
 }
@@ -580,7 +591,7 @@ fn _hb_http_post(hub: HbHub, idx: i64, body: str) -> str ! i64 {
     } else {
         port := if u.port > 0 { u.port } else { 80 }
         s := tcp_connect(u.host, port) or return err(-12)
-        _ := tcp_set_timeout_ms(s, 30000)
+        _ := tcp_set_timeout_ms(s, 20000)
         mut req := db_new(str_len(body) + str_len(hdrs_s) + 256)
         db_push_str(mut req, f"POST {full_path} HTTP/1.1\r\nHost: {u.host}:{port}\r\nConnection: close\r\n{hdrs_s}\r\nContent-Length: {str_len(body)}\r\n\r\n{body}")
         _ := tcp_send_str(s, db_take_str(move req)) or -1
@@ -725,7 +736,7 @@ fn _hb_ensure_connected(mut hub: HbHub, idx: i64) -> bool {
     }
 
     init_params := "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"code-mode-hub\",\"version\":\"2.0.0\"}}"
-    init_res := _hb_rpc(mut hub, idx, "initialize", init_params, 30) or ""
+    init_res := _hb_rpc(mut hub, idx, "initialize", init_params, 15) or ""
     if str_len(init_res) == 0 or (str_len(init_res) >= 8 and str_eq(str_slice(init_res, 0, 8), "__ERR__:")) {
         _hb_close_proc_idx(mut hub, idx)
         return false
@@ -756,7 +767,7 @@ fn _hb_fetch_all_tools(mut hub: HbHub, idx: i64) -> str ! i64 {
     mut cursor := ""
     while true {
         params := if str_len(cursor) > 0 { f"{{\"cursor\":\"{cursor}\"}}" } else { "{}" }
-        res := _hb_rpc(mut hub, idx, "tools/list", params, 30) or ""
+        res := _hb_rpc(mut hub, idx, "tools/list", params, 15) or ""
         if str_len(res) == 0 or (str_len(res) >= 8 and str_eq(str_slice(res, 0, 8), "__ERR__:")) {
             db_free(move all_db)
             return err(-31)
@@ -1006,7 +1017,8 @@ fn hb_search_json(mut hub: HbHub, query: str, server_filter: str, limit: i64) ->
     }
     tcnt := svec_len(terms)
 
-    mut match_scores := ibuf_new(256)
+    mut ms_cap := 512
+    mut match_scores := ibuf_new(ms_cap)
     mut match_srvs := svec_new(256, 1024)
     mut match_tools := svec_new(256, 4096)
 
@@ -1018,6 +1030,7 @@ fn hb_search_json(mut hub: HbHub, query: str, server_filter: str, limit: i64) ->
             f_idx := _hb_find_server(hub, server_filter)
             if f_idx != si { si += 1; continue }
         }
+        sname_low := _hb_lower_ascii(sname)
         tarr := _hb_tools_for_idx(mut hub, si, false) or "[]"
         mut items := jx_arr_items(tarr)
         ic := svec_len(items)
@@ -1028,7 +1041,7 @@ fn hb_search_json(mut hub: HbHub, query: str, server_filter: str, limit: i64) ->
             tname := _hb_lower_ascii(tname_orig)
             tdesc := _hb_lower_ascii(jx_obj_get_str(tj, "description"))
             props := _hb_lower_ascii(jx_obj_get_raw(jx_obj_get_raw(tj, "inputSchema"), "properties"))
-            hay := f"{_hb_lower_ascii(sname)} {tname} {tdesc} {props}"
+            hay := f"{sname_low} {tname} {tdesc} {props}"
 
             mut all_ok := true
             mut score := 0
@@ -1048,6 +1061,15 @@ fn hb_search_json(mut hub: HbHub, query: str, server_filter: str, limit: i64) ->
                 }
             }
             if all_ok {
+                if ibuf_len(match_scores) >= ms_cap {
+                    ncap := ms_cap * 2
+                    nms := ibuf_new(ncap)
+                    mut mk := 0
+                    while mk < ibuf_len(match_scores) { ibuf_push(nms, ibuf_get(match_scores, mk)); mk += 1 }
+                    buf_free(move match_scores)
+                    match_scores = nms
+                    ms_cap = ncap
+                }
                 ibuf_push(match_scores, score)
                 svec_push(mut match_srvs, sname)
                 svec_push(mut match_tools, tj)
@@ -1296,6 +1318,169 @@ fn hb_call_tool_raw(mut hub: HbHub, server: str, tool: str, args_json: str, time
     return _hb_unwrap_to_json_field(res)
 }
 
+// Resolve canonical tool name for server index `idx` (O(1) fast-path when exact name present in cached JSON).
+fn _hb_resolve_tool_name(mut hub: HbHub, idx: i64, tool: str) -> str {
+    tarr := _hb_tools_for_idx(mut hub, idx, false) or "[]"
+    mut real_tool := tool
+    if str_find(tarr, f"\"name\":\"{tool}\"", 0) < 0 {
+        mut items := jx_arr_items(tarr)
+        ic := svec_len(items)
+        nt := hb_norm_name(tool)
+        mut i := 0
+        while i < ic {
+            tn := jx_obj_get_str(svec_get(items, i), "name")
+            if str_eq(tn, tool) or str_eq(hb_norm_name(tn), nt) { real_tool = tn; break }
+            i += 1
+        }
+        svec_free(move items)
+    }
+    return real_tool
+}
+
+// Check if `server` resolves to a stdio server -> returns `idx >= 0` or `-1`.
+fn hb_find_stdio_server(hub: HbHub, server: str) -> i64 {
+    idx := _hb_find_server(hub, server)
+    if idx < 0 { return -1 }
+    if str_eq(svec_get(hub.srv_transports, idx), "stdio") { return idx }
+    return -1
+}
+
+// Pipelined JSON-RPC 2.0 batch call to a single stdio upstream (`idx`):
+//   - Writes wave of up to 32 requests (<= 256KB) in ONE `WriteFile` syscall (zero deadlock vs 1MB pipes!)
+//   - Matches responses in ANY order by exact `id`, preserving deterministic `0..n-1` result order
+//   - Returns `StrVec` of length `n` where each item is unwrapped JSON, `"__ISERR__:..."`, or `"__ERR_CALL__"`.
+@shield
+fn hb_call_batch_stdio(mut hub: HbHub, idx: i64, tools: StrVec, args_jsons: StrVec, timeout_s: i64) -> StrVec {
+    n := svec_len(tools)
+    mut out := svec_new(n + 2, n * 64 + 64)
+    if n <= 0 { return out }
+
+    mut real_tools := svec_new(n + 2, n * 32 + 64)
+    mut i := 0
+    while i < n {
+        svec_push(mut real_tools, _hb_resolve_tool_name(mut hub, idx, svec_get(tools, i)))
+        i += 1
+    }
+
+    if not _hb_ensure_connected(mut hub, idx) {
+        i = 0
+        while i < n { svec_push(mut out, "__ERR_CALL__"); i += 1 }
+        svec_free(move real_tools)
+        return out
+    }
+
+    mut to_eff := timeout_s
+    if to_eff < 1 { to_eff = 1 }
+    if to_eff > 120 { to_eff = 120 }
+    t_end := clock_ns() + to_eff * 1000000000
+
+    mut w0 := 0
+    while w0 < n {
+        // Build wave `[w0 .. w1)`: up to 32 calls & <= 262144 bytes total wire payload
+        mut wire := db_new(4096)
+        base_id := hub.rpc_seq
+        mut w1 := w0
+        while w1 < n and (w1 - w0) < 32 {
+            rt := svec_get(real_tools, w1)
+            aj := svec_get(args_jsons, w1)
+            est := str_len(rt) + str_len(aj) + 96
+            if w1 > w0 and wire.len + est > 262144 { break }
+            req_id := base_id + (w1 - w0)
+            db_push_str(mut wire, "{\"jsonrpc\":\"2.0\",\"id\":")
+            db_push_i64(mut wire, req_id)
+            db_push_str(mut wire, ",\"method\":\"tools/call\",\"params\":{")
+            jx_kv_str(mut wire, "name", rt)
+            jx_kv_raw(mut wire, "arguments", if str_len(aj) > 0 { aj } else { "{}" })
+            db_push_str(mut wire, "}}\n")
+            w1 += 1
+        }
+        wn := w1 - w0
+        hub.rpc_seq = base_id + wn
+
+        mut ok_w := _hb_idx_write_buf(hub, idx, wire.ptr, wire.len)
+        if not ok_w and not _hb_idx_is_alive(hub, idx) {
+            if _hb_ensure_connected(mut hub, idx) {
+                ok_w = _hb_idx_write_buf(hub, idx, wire.ptr, wire.len)
+            }
+        }
+        db_free(move wire)
+
+        if not ok_w {
+            mut k := 0
+            while k < wn { svec_push(mut out, "__ERR_CALL__"); k += 1 }
+            w0 = w1
+            continue
+        }
+
+        // Read all `wn` responses (matching out-of-order by exact `id`) into raw slot buffers
+        unsafe {
+            slots := mem_alloc_aligned(wn * 3 * 8) // [k*3+0]=got, [k*3+1]=ptr, [k*3+2]=len
+            mem_set(slots, 0, wn * 3 * 8)
+            mut recv := 0
+            while recv < wn and clock_ns() < t_end {
+                rem_ms := (t_end - clock_ns()) / 1000000
+                line := _hb_idx_read_line_timeout(mut hub, idx, if rem_ms < 1 { 1 } else { rem_ms }) or "__PIPE_ERR__"
+                if str_eq(line, "__PIPE_ERR__") { break }
+                tp := jx_skip_ws(line, 0)
+                if tp >= str_len(line) or str_byte(line, tp) != 123 { continue }
+                rid := jx_obj_get_i64(line, "id", -999999)
+                slot := rid - base_id
+                if slot < 0 or slot >= wn { continue }
+                if ptr_read_i64(slots, slot * 3) != 0 { continue }
+
+                mut val_s := "__ERR_CALL__"
+                err_raw := jx_obj_get_raw(line, "error")
+                if str_len(err_raw) > 0 and not str_eq(err_raw, "null") {
+                    emsg := jx_obj_get_str(err_raw, "message")
+                    val_s = f"__ISERR__:{if str_len(emsg) > 0 { emsg } else { err_raw }}"
+                } else {
+                    res_raw := jx_obj_get_raw(line, "result")
+                    val_s = _hb_unwrap_to_json_field(res_raw) or "__ERR_CALL__"
+                }
+                vl := str_len(val_s)
+                mut vp := 0
+                if vl > 0 {
+                    vp = mem_alloc_aligned(vl + 1)
+                    if vp != 0 {
+                        mem_copy(vp, val_s as i64, vl)
+                        ptr_write_u8(vp, vl, 0)
+                    }
+                }
+                ptr_write_i64(slots, slot * 3, 1)
+                ptr_write_i64(slots, slot * 3 + 1, vp)
+                ptr_write_i64(slots, slot * 3 + 2, vl)
+                recv += 1
+            }
+
+            mut k := 0
+            while k < wn {
+                got_k := ptr_read_i64(slots, k * 3) != 0
+                vp := ptr_read_i64(slots, k * 3 + 1)
+                vl := ptr_read_i64(slots, k * 3 + 2)
+                if not got_k {
+                    svec_push(mut out, "__ERR_CALL__")
+                } else if vp != 0 and vl > 0 {
+                    mut sdb := db_new(vl + 4)
+                    db_push_raw(mut sdb, vp, vl)
+                    svec_push(mut out, db_take_str(move sdb))
+                } else {
+                    svec_push(mut out, "null")
+                }
+                if vp != 0 { mem_free_aligned(vp) }
+                k += 1
+            }
+            mem_free_aligned(slots)
+        }
+        w0 = w1
+    }
+
+    if ibuf_get(hub.srv_cached, idx) == 1 {
+        ibuf_set(hub.srv_cached, idx, 0)
+    }
+    svec_free(move real_tools)
+    return out
+}
+
 // --- Keep-Alive Bridge State & Dispatcher ---
 
 struct HbBridge {
@@ -1312,9 +1497,18 @@ struct HbBridge {
 fn _hb_gen_token() -> str {
     b := os_csprng_bytes(32) or buf_new(0)
     if buf_len(b) == 32 {
-        out := _osa_hex_encode_bytes(b)
+        mut hdb := db_new(68)
+        mut hi := 0
+        while hi < 32 {
+            v := buf_get(b, hi) & 255
+            n1 := (v >> 4) & 15
+            n2 := v & 15
+            db_push_byte(mut hdb, if n1 < 10 { 48 + n1 } else { 87 + n1 })
+            db_push_byte(mut hdb, if n2 < 10 { 48 + n2 } else { 87 + n2 })
+            hi += 1
+        }
         buf_free(move b)
-        return out
+        return db_take_str(move hdb)
     }
     buf_free(move b)
     mut db := db_new(64)
@@ -1452,7 +1646,9 @@ fn _hb_bridge_dispatch(mut hub: HbHub, token: str, req_line: str) -> str {
         srv := jx_obj_get_str(p, "server")
         tl := jx_obj_get_str(p, "tool")
         args_j := jx_obj_get_raw(p, "arguments")
-        to_s := jx_obj_get_i64(p, "timeout", 120)
+        mut to_s := jx_obj_get_i64(p, "timeout", 60)
+        if to_s < 1 { to_s = 1 }
+        if to_s > 120 { to_s = 120 }
         res := hb_call_tool_raw(mut hub, srv, tl, args_j, to_s) or "__ERR_CALL__"
         if str_eq(res, "__ERR_CALL__") {
             db_push_str(mut db, "{\"ok\":false,\"error\":")
@@ -1478,9 +1674,58 @@ fn _hb_bridge_dispatch(mut hub: HbHub, token: str, req_line: str) -> str {
         while bi < ic {
             citem := svec_get(items, bi)
             csrv := jx_obj_get_str(citem, "server")
+            sidx := hb_find_stdio_server(hub, csrv)
+            // Detect maximal contiguous same-stdio-server run for single-WriteFile JSON-RPC pipelining!
+            mut r_end := bi + 1
+            if sidx >= 0 {
+                while r_end < ic {
+                    nsrv := jx_obj_get_str(svec_get(items, r_end), "server")
+                    if hb_find_stdio_server(hub, nsrv) != sidx { break }
+                    r_end += 1
+                }
+            }
+            if r_end - bi >= 2 {
+                rn := r_end - bi
+                mut r_tools := svec_new(rn + 2, rn * 32)
+                mut r_args := svec_new(rn + 2, rn * 64)
+                mut max_to := 60
+                mut ri := 0
+                while ri < rn {
+                    ci := svec_get(items, bi + ri)
+                    svec_push(mut r_tools, jx_obj_get_str(ci, "tool"))
+                    svec_push(mut r_args, jx_obj_get_raw(ci, "arguments"))
+                    cto := jx_obj_get_i64(ci, "timeout", 60)
+                    if cto > max_to { max_to = cto }
+                    ri += 1
+                }
+                mut pres := hb_call_batch_stdio(mut hub, sidx, r_tools, r_args, max_to)
+                ri = 0
+                while ri < rn {
+                    cres := svec_get(pres, ri)
+                    if str_eq(cres, "__ERR_CALL__") {
+                        batch_err = f"Upstream MCP call failed: {csrv}/{svec_get(r_tools, ri)}"
+                        break
+                    } else if str_len(cres) >= 10 and str_eq(str_slice(cres, 0, 10), "__ISERR__:") {
+                        batch_err = str_slice(cres, 10, str_len(cres))
+                        break
+                    }
+                    jx_sep(mut db)
+                    db_push_str(mut db, cres)
+                    ri += 1
+                }
+                svec_free(move pres)
+                svec_free(move r_tools)
+                svec_free(move r_args)
+                if str_len(batch_err) > 0 { break }
+                bi = r_end
+                continue
+            }
+
             ctl := jx_obj_get_str(citem, "tool")
             cargs := jx_obj_get_raw(citem, "arguments")
-            cto := jx_obj_get_i64(citem, "timeout", 120)
+            mut cto := jx_obj_get_i64(citem, "timeout", 60)
+            if cto < 1 { cto = 1 }
+            if cto > 120 { cto = 120 }
             cres := hb_call_tool_raw(mut hub, csrv, ctl, cargs, cto) or "__ERR_CALL__"
             if str_eq(cres, "__ERR_CALL__") {
                 batch_err = f"Upstream MCP call failed: {csrv}/{ctl}"
