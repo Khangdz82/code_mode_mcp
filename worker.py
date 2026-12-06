@@ -95,7 +95,7 @@ def execute(code, cwd=None):
             exec(compile(tree, filename, "exec"), STATE)
         if last_expr is not None:
             value = eval(compile(ast.Expression(last_expr.value), filename, "eval"), STATE)
-            has_value = True
+            has_value = value is not None
     except BaseException:
         ok = False
         traceback.print_exc()
@@ -105,7 +105,7 @@ def execute(code, cwd=None):
         "ok": ok,
         "stdout": out.getvalue(),
         "stderr": err.getvalue(),
-        "value": repr(value)[:20000] if has_value else None,
+        "value": repr(value)[:500000] if has_value else None,
         "has_value": has_value,
     }
 

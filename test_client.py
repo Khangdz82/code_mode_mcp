@@ -171,9 +171,22 @@ def test_core_repl():
             ], cwd=ax_tmp)
             axr_txt = axr["result"]["content"][0]["text"]
             assert axr["result"]["isError"] is False, axr_txt
-            assert "nested/deep.ax" in axr_txt and "deep.ax:2: fn target_one()" in axr_txt and "deep.ax:3:     check_stmt(1)" in axr_txt, axr_txt
-            assert "indented_skip" not in axr_txt and "=== [7] glob ===\n\n=== [8] glob ===\nnested/deep.ax" in axr_txt, axr_txt
+            assert "nested/deep.ax" in axr_txt and "@deep.ax\n2: fn target_one()" in axr_txt and "3:     check_stmt(1)" in axr_txt, axr_txt
+            assert "deep.ax:2: fn target_one()" in axr_txt and "indented_skip" not in axr_txt, axr_txt
+            assert "=== [7] glob ===\n\n=== [8] glob ===\nnested/deep.ax" in axr_txt, axr_txt
             assert "=== [9] glob ===\n.env" in axr_txt and "FOUR" in axr_txt, axr_txt
+
+            # v3.2 token-saving superpowers: silent + $var + filter + pick + read_symbol + repo_map + flat grep
+            axv = sess.ax_exec([
+                {"op": "glob", "pattern": "**/*.ax", "as": "ax_files", "silent": True},
+                {"op": "read_symbol", "path": "$ax_files", "symbols": ["target_one"]},
+                {"op": "repo_map", "path": "."},
+                {"op": "grep", "path": "nested/deep.ax", "pattern": "^fn target_one|check_stmt", "flat": True},
+            ], cwd=ax_tmp)
+            axv_txt = axv["result"]["content"][0]["text"]
+            assert axv["result"]["isError"] is False, axv_txt
+            assert "=== [0]" not in axv_txt and "@deep.ax:2-4 (function target_one)" in axv_txt, axv_txt
+            assert "deep.ax (5L): target_one, indented_skip" in axv_txt and "deep.ax:2: fn target_one()" in axv_txt, axv_txt
 
         # Lazy Python worker startup + persistent REPL checks
         t0 = time.perf_counter()
@@ -210,7 +223,11 @@ def test_core_repl():
         t_feat = r_feat["result"]["content"][0]["text"]
         assert r_feat["result"]["isError"] is False, t_feat[:300]
         assert "buf_ok" in t_feat
-        assert len(t_feat) <= 24100 and "[truncated " in t_feat and "L1099_" in t_feat.splitlines()[-2]
+        assert len(t_feat) <= 24100 and "[truncated " in t_feat and "L1099_" in t_feat.splitlines()[-1] and "[value] None" not in t_feat, t_feat[-200:]
+        # Zero-loss spillover verification: recover middle line L0500_ from out_1 without re-running py_exec!
+        assert "full=out_1: read_out" in t_feat, t_feat
+        r_spill = sess.ax_exec({"op": "read_out", "id": "out_1", "pattern": "L0500_"})
+        assert r_spill["result"]["isError"] is False and "L0500_" in r_spill["result"]["content"][0]["text"], r_spill
 
         r_val = sess.py_exec("x + 1")
         assert r_val["result"]["isError"] is False and "[value] 42" in r_val["result"]["content"][0]["text"], r_val
@@ -409,11 +426,22 @@ try:
 except Exception:
     pass
 
-# 8. tools_help (exact 42-tool standard suite)
+# 8. v3.2 token-saving tools (read_symbol, repo_map, pick, compact, snippets) & tools_help (47-tool suite)
+sym_out = read_symbol("src/sub/helper.py", ["greet"])
+assert "@helper.py:1-2 (function greet)" in sym_out and "return 'hi'" in sym_out, sym_out
+rm_out = repo_map(".")
+assert "helper.py (2L): greet" in rm_out, rm_out
+assert pick({{"total": 2, "items": [{{"id": 1, "name": "x"}}, {{"id": 2, "name": "y"}}]}}, "total", "items[].name") == {{"total": 2, "items[].name": ["x", "y"]}}
+assert "keys" in compact({{"a": {{"b": {{"c": {{"d": {{"e": 1}}}}}}}}}}, max_depth=3)
+os.environ["CODE_MODE_SNIPPETS_PATH"] = os.path.join(pwd(), "data", "snippets.json")
+snippets.save("double_val", "result = n * 2", "Double n")
+assert snippets.run("double_val", n=21) == 42
+assert snippets.delete("double_val")["deleted"] is True
+
 help_all = tools_help()
 help_lines = help_all.splitlines()
-assert len(help_lines) == 42, f"expected 42 tools, got {{len(help_lines)}}:\\n{{help_all}}"
-assert "read(" in help_all and "create_file(" in help_all and "web_search(" in help_all and "mcp" in help_all
+assert len(help_lines) == 47, f"expected 47 tools, got {{len(help_lines)}}:\\n{{help_all}}"
+assert "read(" in help_all and "read_symbol(" in help_all and "repo_map(" in help_all and "snippets" in help_all and "mcp" in help_all
 print(f"TOOLKIT_OK tools={{len(help_lines)}} sh_many_s={{par_elapsed:.3f}}")
 """
                 res = sess.py_exec(code, cwd=tmp)

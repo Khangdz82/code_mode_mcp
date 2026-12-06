@@ -1003,24 +1003,45 @@ fn hb_list_tools_json(mut hub: HbHub, server: str, refresh: bool) -> str ! i64 {
     return ok(db_take_str(move db))
 }
 
+fn _hb_tokenize_query(query: str) -> StrVec {
+    mut terms := svec_new(8, 128)
+    qn := str_len(query)
+    mut i := 0
+    while i < qn {
+        // Skip separators: space, tab, _, -, /, ., :, ,
+        while i < qn {
+            b := str_byte(query, i)
+            if b == 32 or b == 9 or b == 95 or b == 45 or b == 47 or b == 46 or b == 58 or b == 44 { i += 1 } else { break }
+        }
+        if i >= qn { break }
+        mut db := db_new(32)
+        mut prev_lo := false
+        while i < qn {
+            b := str_byte(query, i)
+            if b == 32 or b == 9 or b == 95 or b == 45 or b == 47 or b == 46 or b == 58 or b == 44 { break }
+            is_up := b >= 65 and b <= 90
+            // Split camelCase boundary (`readFile` -> `read`, `file`)
+            if is_up and prev_lo and db.len > 0 { break }
+            db_push_byte(mut db, if is_up { b + 32 } else { b })
+            prev_lo = (b >= 97 and b <= 122) or (b >= 48 and b <= 57)
+            i += 1
+        }
+        if db.len > 0 { svec_push(mut terms, db_take_str(move db)) } else { db_free(move db) }
+    }
+    return terms
+}
+
 fn hb_search_json(mut hub: HbHub, query: str, server_filter: str, limit: i64) -> str {
     q_low := _hb_lower_ascii(query)
-    mut terms := svec_new(8, 128)
-    mut pos := 0
-    qn := str_len(q_low)
-    while pos < qn {
-        while pos < qn and (str_byte(q_low, pos) == 32 or str_byte(q_low, pos) == 9) { pos += 1 }
-        if pos >= qn { break }
-        st := pos
-        while pos < qn and str_byte(q_low, pos) != 32 and str_byte(q_low, pos) != 9 { pos += 1 }
-        svec_push(mut terms, str_slice(q_low, st, pos))
-    }
+    mut terms := _hb_tokenize_query(query)
     tcnt := svec_len(terms)
 
     mut ms_cap := 512
     mut match_scores := ibuf_new(ms_cap)
+    mut match_full := ibuf_new(ms_cap)
     mut match_srvs := svec_new(256, 1024)
     mut match_tools := svec_new(256, 4096)
+    mut has_any_full := false
 
     scnt := svec_len(hub.srv_names)
     mut si := 0
@@ -1043,34 +1064,50 @@ fn hb_search_json(mut hub: HbHub, query: str, server_filter: str, limit: i64) ->
             props := _hb_lower_ascii(jx_obj_get_raw(jx_obj_get_raw(tj, "inputSchema"), "properties"))
             hay := f"{sname_low} {tname} {tdesc} {props}"
 
-            mut all_ok := true
+            mut matched_n := 0
             mut score := 0
             if tcnt > 0 {
                 mut ti := 0
                 while ti < tcnt {
                     term := svec_get(terms, ti)
-                    if str_find(hay, term, 0) < 0 { all_ok = false; break }
-                    if str_find(tname, term, 0) >= 0 { score += 20 }
-                    if str_find(props, term, 0) >= 0 { score += 10 }
-                    if str_find(tdesc, term, 0) >= 0 { score += 5 }
+                    if str_find(hay, term, 0) >= 0 {
+                        matched_n += 1
+                        if str_find(tname, term, 0) >= 0 { score += 25 }
+                        if str_find(sname_low, term, 0) >= 0 { score += 12 }
+                        if str_find(props, term, 0) >= 0 { score += 10 }
+                        if str_find(tdesc, term, 0) >= 0 { score += 5 }
+                    }
                     ti += 1
                 }
-                if all_ok {
+                if matched_n == tcnt {
+                    score += 200
                     if str_eq(tname, q_low) { score += 100 }
                     else if str_len(q_low) > 0 and str_find(tname, q_low, 0) == 0 { score += 50 }
+                } else if matched_n > 0 {
+                    score += matched_n * 10
                 }
             }
-            if all_ok {
+            is_full := tcnt == 0 or matched_n == tcnt
+            if is_full or matched_n > 0 {
+                if is_full { has_any_full = true }
                 if ibuf_len(match_scores) >= ms_cap {
                     ncap := ms_cap * 2
                     nms := ibuf_new(ncap)
+                    nmf := ibuf_new(ncap)
                     mut mk := 0
-                    while mk < ibuf_len(match_scores) { ibuf_push(nms, ibuf_get(match_scores, mk)); mk += 1 }
+                    while mk < ibuf_len(match_scores) {
+                        ibuf_push(nms, ibuf_get(match_scores, mk))
+                        ibuf_push(nmf, ibuf_get(match_full, mk))
+                        mk += 1
+                    }
                     buf_free(move match_scores)
+                    buf_free(move match_full)
                     match_scores = nms
+                    match_full = nmf
                     ms_cap = ncap
                 }
                 ibuf_push(match_scores, score)
+                ibuf_push(match_full, if is_full { 1 } else { 0 })
                 svec_push(mut match_srvs, sname)
                 svec_push(mut match_tools, tj)
             }
@@ -1081,7 +1118,7 @@ fn hb_search_json(mut hub: HbHub, query: str, server_filter: str, limit: i64) ->
     }
     svec_free(move terms)
 
-    // Selection top-K by descending score
+    // Selection top-K by descending score (full-match tier first; automatic partial-match fallback if 0 full hits!)
     mcnt := ibuf_len(match_scores)
     mut used := ibuf_new(mcnt + 2)
     mut ui := 0
@@ -1096,10 +1133,12 @@ fn hb_search_json(mut hub: HbHub, query: str, server_filter: str, limit: i64) ->
         mut k := 0
         while k < mcnt {
             if ibuf_get(used, k) == 0 {
-                sc := ibuf_get(match_scores, k)
-                if sc > best_sc {
-                    best_sc = sc
-                    best_idx = k
+                if not has_any_full or ibuf_get(match_full, k) == 1 {
+                    sc := ibuf_get(match_scores, k)
+                    if sc > best_sc {
+                        best_sc = sc
+                        best_idx = k
+                    }
                 }
             }
             k += 1
@@ -1123,9 +1162,54 @@ fn hb_search_json(mut hub: HbHub, query: str, server_filter: str, limit: i64) ->
     }
     db_push_byte(mut out, 93)
     buf_free(move used)
+    buf_free(move match_full)
     buf_free(move match_scores)
     svec_free(move match_srvs)
     svec_free(move match_tools)
+    return db_take_str(move out)
+}
+
+// Cloudflare-style ultra-compact typed stub generator (~10x fewer tokens than JSON Schema!)
+fn hb_stubs_str(mut hub: HbHub, server_filter: str, limit: i64 = 120) -> str {
+    scnt := svec_len(hub.srv_names)
+    mut out := db_new(2048)
+    mut emitted := 0
+    mut si := 0
+    while si < scnt and emitted < limit {
+        sname := "" + svec_get(hub.srv_names, si)
+        if str_len(server_filter) > 0 {
+            f_idx := _hb_find_server(hub, server_filter)
+            if f_idx != si { si += 1; continue }
+        }
+        tarr := _hb_tools_for_idx(mut hub, si, false) or "[]"
+        mut items := jx_arr_items(tarr)
+        ic := svec_len(items)
+        if out.len > 0 { db_push_byte(mut out, 10) }
+        db_push_str(mut out, f"# {sname} ({ic} tools)")
+        mut ii := 0
+        while ii < ic and emitted < limit {
+            tj := svec_get(items, ii)
+            sig := hb_format_signature(tj)
+            desc := jx_obj_get_str(tj, "description")
+            nl := str_find_byte(desc, 10, 0)
+            fl := if nl >= 0 { str_slice(desc, 0, nl) } else { desc }
+            sd := if str_len(fl) > 90 { str_slice(fl, 0, 90) } else { fl }
+            db_push_byte(mut out, 10)
+            db_push_str(mut out, sig)
+            if str_len(sd) > 0 {
+                db_push_str(mut out, "  # ")
+                db_push_str(mut out, sd)
+            }
+            emitted += 1
+            ii += 1
+        }
+        if ii < ic {
+            db_push_str(mut out, f"\n# ... (+{ic - ii} more in {sname})")
+        }
+        svec_free(move items)
+        si += 1
+    }
+    if out.len == 0 { db_free(move out); return "(no upstream tools)" }
     return db_take_str(move out)
 }
 
@@ -1628,6 +1712,13 @@ fn _hb_bridge_dispatch(mut hub: HbHub, token: str, req_line: str) -> str {
         db_push_str(mut db, "{\"ok\":true,\"result\":")
         db_push_str(mut db, res)
         db_push_byte(mut db, 125)
+    } else if str_eq(op, "stubs") {
+        srv := jx_obj_get_str(p, "server")
+        lim := jx_obj_get_i64(p, "limit", 120)
+        res := hb_stubs_str(mut hub, srv, lim)
+        db_push_str(mut db, "{\"ok\":true,\"result\":\"")
+        jx_push_escaped(mut db, res)
+        db_push_str(mut db, "\"}")
     } else if str_eq(op, "describe") {
         tgt := jx_obj_get_str(p, "target")
         tl := jx_obj_get_str(p, "tool")

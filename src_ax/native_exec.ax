@@ -16,6 +16,7 @@ use src_ax::jsonx
 use src_ax::proc
 use src_ax::hub
 use src_ax::par_pool
+use src_ax::fast_rx
 use src_ax::fast_fs
 
 struct NxOutcome {
@@ -50,10 +51,11 @@ fn _nx_is_word_byte(b: i64) -> bool {
     return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
 }
 
-fn _nx_subst_refs(step_j: str, prev_out: str, outs: StrVec) -> str {
-    if str_find(step_j, "$", 0) < 0 { return step_j }
+fn _nx_subst_refs(step_j: str, prev_out: str, outs: StrVec, var_names: StrVec, var_vals: StrVec) -> str {
+    if str_find_byte(step_j, 36, 0) < 0 { return step_j }
     n := str_len(step_j)
     ocnt := svec_len(outs)
+    vcnt := svec_len(var_names)
     mut db := db_new(n + 128)
     mut in_str := false
     mut esc := false
@@ -99,11 +101,211 @@ fn _nx_subst_refs(step_j: str, prev_out: str, outs: StrVec) -> str {
                     continue
                 }
             }
+            if vcnt > 0 and ((d >= 65 and d <= 90) or (d >= 97 and d <= 122) or d == 95) {
+                mut ve := i + 2
+                while ve < n and _nx_is_word_byte(str_byte(step_j, ve)) { ve += 1 }
+                vnm := str_slice(step_j, i + 1, ve)
+                mut matched_v := false
+                mut vi := vcnt - 1
+                while vi >= 0 {
+                    if str_eq(svec_get(var_names, vi), vnm) {
+                        jx_push_escaped(mut db, _nx_trim(svec_get(var_vals, vi)))
+                        matched_v = true
+                        break
+                    }
+                    vi -= 1
+                }
+                if matched_v {
+                    i = ve
+                    continue
+                }
+            }
         }
         db_push_byte(mut db, b)
         i += 1
     }
     return db_take_str(move db)
+}
+
+// Strip ANSI CSI/OSC color codes & collapse `\r` progress-bar overwrites (0-alloc fast path when clean!)
+fn _nx_scrub_ansi_cr(raw: str) -> str {
+    n := str_len(raw)
+    if n <= 0 { return raw }
+    unsafe {
+        sp := raw as i64
+        if rxp_find_byte_avx2(sp, n, 0, 27) < 0 and rxp_find_byte_avx2(sp, n, 0, 13) < 0 {
+            return raw
+        }
+        mut db := db_new(n + 16)
+        mut line_start_db := 0
+        mut i := 0
+        while i < n {
+            b := ptr_read_u8(sp, i)
+            if b == 27 { // ESC
+                if i + 1 < n {
+                    nx := ptr_read_u8(sp, i + 1)
+                    if nx == 91 { // CSI: ESC [ ... (0x40..0x7E)
+                        i += 2
+                        while i < n {
+                            cb := ptr_read_u8(sp, i)
+                            i += 1
+                            if cb >= 64 and cb <= 126 { break }
+                        }
+                        continue
+                    } else if nx == 93 { // OSC: ESC ] ... (BEL or ESC \)
+                        i += 2
+                        while i < n {
+                            cb := ptr_read_u8(sp, i)
+                            if cb == 7 { i += 1; break }
+                            if cb == 27 and i + 1 < n and ptr_read_u8(sp, i + 1) == 92 { i += 2; break }
+                            i += 1
+                        }
+                        continue
+                    }
+                }
+                i += 2
+                continue
+            }
+            if b == 13 { // '\r'
+                if i + 1 < n and ptr_read_u8(sp, i + 1) == 10 {
+                    i += 1
+                    continue
+                }
+                // Progress overwrite: rewind current line in `db`
+                db.len = line_start_db
+                i += 1
+                continue
+            }
+            db_push_byte(mut db, b)
+            if b == 10 { line_start_db = db.len }
+            i += 1
+        }
+        return db_take_str(move db)
+    }
+}
+
+// Native AVX2 post-filter pipeline for ANY step: `pick` (JSON), `filter` (regex), `head_lines`, `tail_lines`, `count_only`
+fn _nx_postprocess_step(step_j: str, ok_s: bool, raw_out: str, fuel_p: i64) -> str {
+    if not ok_s { return raw_out }
+    if str_find(step_j, "\"pick\"", 0) < 0 and str_find(step_j, "\"filter\"", 0) < 0 and str_find(step_j, "\"head_lines\"", 0) < 0 and str_find(step_j, "\"tail_lines\"", 0) < 0 and str_find(step_j, "\"count_only\"", 0) < 0 {
+        return raw_out
+    }
+    mut cur := raw_out
+
+    pick_s := jx_obj_get_str(step_j, "pick")
+    if str_len(pick_s) > 0 and str_len(cur) > 0 {
+        // Handle `[200] {...}` prefix from `fetch` cleanly
+        mut pref := ""
+        mut body := cur
+        if str_byte(cur, 0) == 91 {
+            rb := str_find_byte(cur, 93, 1)
+            if rb > 1 and rb < 8 and rb + 2 < str_len(cur) and str_byte(cur, rb + 1) == 32 {
+                nb := str_byte(cur, rb + 2)
+                if nb == 123 or nb == 91 {
+                    pref = "" + str_slice(cur, 0, rb + 2)
+                    body = str_slice(cur, rb + 2, str_len(cur))
+                }
+            }
+        }
+        picked := jx_pick_json(body, pick_s)
+        if str_len(picked) > 0 {
+            cur = if str_len(pref) > 0 { pref + picked } else { picked }
+        }
+    }
+
+    flt_s := jx_obj_get_str(step_j, "filter")
+    if str_len(flt_s) > 0 and str_len(cur) > 0 {
+        inv := jx_obj_get_bool(step_j, "invert_filter", false)
+        fic := jx_obj_get_bool(step_j, "filter_icase", false)
+        plan := rxp_compile(flt_s, fic, true)
+        if plan.mode != 0 {
+            pv := rxp_view(plan)
+            mut fdb := db_new(1024)
+            unsafe {
+                cp := cur as i64
+                cn := str_len(cur)
+                mut pos := 0
+                while pos < cn {
+                    nl := rxp_find_byte_avx2(cp, cn, pos, 10)
+                    le := if nl < 0 { cn } else { nl }
+                    mut ce := le
+                    if ce > pos and ptr_read_u8(cp, ce - 1) == 13 { ce -= 1 }
+                    mut hit := false
+                    if pv.mode >= 1 and pv.mode <= 4 {
+                        cpos := rxp_find_candidate_v(pv, cp + pos, ce - pos, 0)
+                        if cpos >= 0 {
+                            hit = if pv.need_verify {
+                                rxp_match_line_raw_ptr(pv.rx_code_p, pv.rx_clen, pv.rx_has_sa, pv.rx_ci, cp + pos, ce - pos, fuel_p)
+                            } else { true }
+                        }
+                    } else if pv.mode == 5 {
+                        hit = rxp_match_line_raw_ptr(pv.rx_code_p, pv.rx_clen, pv.rx_has_sa, pv.rx_ci, cp + pos, ce - pos, fuel_p)
+                    }
+                    if (hit and not inv) or (not hit and inv) {
+                        if fdb.len > 0 { db_push_byte(mut fdb, 10) }
+                        db_push_raw(mut fdb, cp + pos, ce - pos)
+                    }
+                    if nl < 0 { break }
+                    pos = nl + 1
+                }
+            }
+            rxp_free(move plan)
+            cur = db_take_str(move fdb)
+        } else {
+            rxp_free(move plan)
+        }
+    }
+
+    hl := jx_obj_get_i64(step_j, "head_lines", 0)
+    if hl > 0 and str_len(cur) > 0 {
+        unsafe {
+            cp := cur as i64
+            cn := str_len(cur)
+            mut pos := 0
+            mut rem := hl
+            while pos < cn and rem > 0 {
+                nl := rxp_find_byte_avx2(cp, cn, pos, 10)
+                if nl < 0 { pos = cn; break }
+                pos = nl + 1
+                rem -= 1
+            }
+            mut end_p := pos
+            if end_p > 0 and ptr_read_u8(cp, end_p - 1) == 10 { end_p -= 1 }
+            if end_p > 0 and ptr_read_u8(cp, end_p - 1) == 13 { end_p -= 1 }
+            cur = "" + str_slice(cur, 0, end_p)
+        }
+    }
+
+    tl := jx_obj_get_i64(step_j, "tail_lines", 0)
+    if tl > 0 and str_len(cur) > 0 {
+        unsafe {
+            cp := cur as i64
+            cn := str_len(cur)
+            mut hi := cn
+            if hi > 0 and ptr_read_u8(cp, hi - 1) == 10 { hi -= 1 }
+            mut rem := tl
+            mut start_off := 0
+            while rem > 0 and hi > 0 {
+                prev := rxp_rfind_nl_avx2(cp, 0, hi)
+                if prev < 0 { start_off = 0; break }
+                rem -= 1
+                if rem == 0 { start_off = prev + 1; break }
+                hi = prev
+            }
+            cur = "" + str_slice(cur, start_off, cn)
+        }
+    }
+
+    if jx_obj_get_bool(step_j, "count_only", false) {
+        cn := str_len(cur)
+        mut lc := 0
+        if cn > 0 {
+            unsafe { lc = rxp_count_nl_avx2(cur as i64, 0, cn) }
+            if str_byte(cur, cn - 1) != 10 { lc += 1 }
+        }
+        return f"{lc} lines ({cn} B)"
+    }
+    return cur
 }
 
 fn _nx_is_html_resp(headers_raw: str, body: str) -> bool {
@@ -200,17 +402,18 @@ fn _nx_html_to_text(raw: str) -> str {
 }
 
 fn _nx_is_readonly_op(op: str) -> bool {
-    return str_eq(op, "read") or str_eq(op, "read_many") or str_eq(op, "head") or str_eq(op, "tail") or str_eq(op, "stat") or str_eq(op, "diff") or str_eq(op, "glob") or str_eq(op, "grep") or str_eq(op, "find_symbols") or str_eq(op, "ls") or str_eq(op, "tree") or str_eq(op, "fetch")
+    return str_eq(op, "read") or str_eq(op, "read_many") or str_eq(op, "read_symbol") or str_eq(op, "repo_map") or str_eq(op, "head") or str_eq(op, "tail") or str_eq(op, "stat") or str_eq(op, "diff") or str_eq(op, "glob") or str_eq(op, "grep") or str_eq(op, "find_symbols") or str_eq(op, "ls") or str_eq(op, "tree") or str_eq(op, "fetch")
 }
 
 fn _nx_is_heavy_ro_op(op: str) -> bool {
-    return str_eq(op, "grep") or str_eq(op, "glob") or str_eq(op, "find_symbols") or str_eq(op, "read_many") or str_eq(op, "fetch") or str_eq(op, "diff") or str_eq(op, "tree")
+    return str_eq(op, "grep") or str_eq(op, "glob") or str_eq(op, "find_symbols") or str_eq(op, "read_symbol") or str_eq(op, "repo_map") or str_eq(op, "read_many") or str_eq(op, "fetch") or str_eq(op, "diff") or str_eq(op, "tree")
 }
 
-// Returns true iff `step_j` contains a `$prev` (when `cur_idx > w_start`) or `$k` reference where `k >= w_start`.
-fn _nx_has_intra_wave_ref(step_j: str, w_start: i64, cur_idx: i64) -> bool {
+// Returns true iff `step_j` contains a `$prev` (when `cur_idx > w_start`), `$k` (`k >= w_start`), or `$var` bound in this wave.
+fn _nx_has_intra_wave_ref(step_j: str, w_start: i64, cur_idx: i64, wave_vars: StrVec) -> bool {
     if str_find_byte(step_j, 36, 0) < 0 { return false }
     n := str_len(step_j)
+    wvc := svec_len(wave_vars)
     mut in_str := false
     mut esc := false
     mut i := 0
@@ -235,6 +438,18 @@ fn _nx_has_intra_wave_ref(step_j: str, w_start: i64, cur_idx: i64) -> bool {
                 idx := d - 48
                 if idx >= w_start { return true }
                 i += 2
+                continue
+            }
+            if wvc > 0 and ((d >= 65 and d <= 90) or (d >= 97 and d <= 122) or d == 95) {
+                mut ve := i + 2
+                while ve < n and _nx_is_word_byte(str_byte(step_j, ve)) { ve += 1 }
+                vnm := str_slice(step_j, i + 1, ve)
+                mut vi := 0
+                while vi < wvc {
+                    if str_eq(svec_get(wave_vars, vi), vnm) { return true }
+                    vi += 1
+                }
+                i = ve
                 continue
             }
         }
@@ -522,14 +737,62 @@ fn _nx_run_ro_step_sc(api: PxApi, sc: i64, base_cwd: str, op: str, step_j: str, 
         mr := jx_obj_get_i64(step_j, "max_results", 200)
         fo := jx_obj_get_bool(step_j, "files_only", false)
         inc_h := jx_obj_get_bool(step_j, "include_hidden", false)
-        return (true, op, ff_grep_sc(api, sc, root, pat, gf, ic, urx, ctx, mr, fo, inc_h))
+        grp := not jx_obj_get_bool(step_j, "flat", false)
+        return (true, op, ff_grep_sc(api, sc, root, pat, gf, ic, urx, ctx, mr, fo, inc_h, grp))
     }
 
     if str_eq(op, "find_symbols") {
         tgt := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "path"))
         kind := jx_obj_get_str(step_j, "kind")
         lim := jx_obj_get_i64(step_j, "limit", 300)
-        return (true, op, ff_find_symbols_sc(api, sc, tgt, kind, lim))
+        grp := not jx_obj_get_bool(step_j, "flat", false)
+        return (true, op, ff_find_symbols_sc(api, sc, tgt, kind, lim, grp))
+    }
+
+    if str_eq(op, "read_symbol") {
+        p := jx_obj_get_str(step_j, "path")
+        if str_len(p) == 0 { return (false, op, "Missing 'path'") }
+        full := _nx_resolve(base_cwd, p)
+        mut syms := svec_new(8, 128)
+        sarr := jx_obj_get_raw(step_j, "symbols")
+        if str_len(sarr) >= 2 and str_byte(sarr, 0) == 91 {
+            mut raw_s := jx_arr_items(sarr)
+            mut ri := 0
+            while ri < svec_len(raw_s) {
+                sv := _nx_trim(jx_unquote(svec_get(raw_s, ri)))
+                if str_len(sv) > 0 { svec_push(mut syms, "" + sv) }
+                ri += 1
+            }
+            svec_free(move raw_s)
+        } else {
+            one := jx_obj_get_str(step_j, "symbol")
+            single := if str_len(one) > 0 { one } else { jx_obj_get_str(step_j, "symbols") }
+            if str_len(single) > 0 {
+                mut pos := 0
+                sn := str_len(single)
+                while pos <= sn {
+                    mut cm := str_find_byte(single, 44, pos)
+                    if cm < 0 { cm = sn }
+                    sv := _nx_trim(str_slice(single, pos, cm))
+                    if str_len(sv) > 0 { svec_push(mut syms, "" + sv) }
+                    if cm >= sn { break }
+                    pos = cm + 1
+                }
+            }
+        }
+        num := jx_obj_get_bool(step_j, "numbered", true)
+        mc := jx_obj_get_i64(step_j, "max_chars", step_cap)
+        (ok_rs, txt_rs) := ff_read_symbol_sc(api, sc, full, syms, num, mc)
+        svec_free(move syms)
+        return (ok_rs, op, txt_rs)
+    }
+
+    if str_eq(op, "repo_map") {
+        root := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "path"))
+        gf := jx_obj_get_str(step_j, "glob_filter")
+        lf := jx_obj_get_i64(step_j, "limit_files", 150)
+        ms := jx_obj_get_i64(step_j, "max_syms", 12)
+        return (true, op, ff_repo_map_sc(api, sc, root, gf, lf, ms))
     }
 
     if str_eq(op, "ls") {
@@ -587,7 +850,8 @@ fn _nx_wave_par_worker(warg: i64) -> i64 {
             if idx < 0 { break }
             step_j := _nx_raw_to_str(ptr_read_i64(s_ptrs, idx), ptr_read_i64(s_lens, idx))
             op := jx_obj_get_str(step_j, "op")
-            (ok_s, op_nm, out_s) := _nx_run_ro_step_sc(api, sc, base_cwd, op, step_j, step_cap, t_deadline)
+            (ok_s, op_nm, raw_out) := _nx_run_ro_step_sc(api, sc, base_cwd, op, step_j, step_cap, t_deadline)
+            out_s := _nx_postprocess_step(step_j, ok_s, raw_out, ptr_read_i64(sc, 6))
             (op_p, op_l) := _nx_str_to_raw(op_nm)
             (out_p, out_l) := _nx_str_to_raw(out_s)
             ptr_write_i64(slots, idx * 5, if ok_s { 1 } else { 0 })
@@ -650,14 +914,103 @@ fn _nx_rem_s(t_deadline: i64, req_s: i64, max_s: i64) -> i64 {
     return s
 }
 
-fn _nx_run_step(mut hub: HbHub, base_cwd: str, step_j: str, step_cap: i64, t_deadline: i64) -> (bool, str, str) {
+fn _nx_run_step(mut hub: HbHub, ostore: OutStore, base_cwd: str, step_j: str, step_cap: i64, t_deadline: i64) -> (bool, str, str) {
     op := jx_obj_get_str(step_j, "op")
     if str_len(op) == 0 {
         return (false, "unknown", "Missing 'op' field in step")
     }
+    sc_main := wf_main_scratch(hub.api)
+    mut fuel_p := 0
+    unsafe { fuel_p = ptr_read_i64(sc_main, 6) }
 
     if _nx_is_readonly_op(op) {
-        return _nx_run_ro_step_sc(hub.api, wf_main_scratch(hub.api), base_cwd, op, step_j, step_cap, t_deadline)
+        (ok_r, op_r, raw_r) := _nx_run_ro_step_sc(hub.api, sc_main, base_cwd, op, step_j, step_cap, t_deadline)
+        return (ok_r, op_r, _nx_postprocess_step(step_j, ok_r, raw_r, fuel_p))
+    }
+
+    if str_eq(op, "read_out") {
+        oid := jx_obj_get_str(step_j, "id")
+        if str_eq(oid, "list") { return (true, op, out_store_list(ostore)) }
+        (found, full_txt) := out_store_get(ostore, oid)
+        if not found { return (false, op, f"Saved output not found: '{oid}'. Active: {out_store_list(ostore)}") }
+        pat := jx_obj_get_str(step_j, "pattern")
+        sl := jx_obj_get_i64(step_j, "start_line", 1)
+        el := jx_obj_get_i64(step_j, "end_line", 0)
+        num := jx_obj_get_bool(step_j, "numbered", false)
+        ic_p := jx_obj_get_bool(step_j, "ignore_case", false)
+        mut res_txt := full_txt
+        if str_len(pat) > 0 {
+            plan := rxp_compile(pat, ic_p, jx_obj_get_bool(step_j, "regex", true))
+            if plan.mode == 0 { rxp_free(move plan); return (false, op, "[read_out error: invalid regex]") }
+            pv := rxp_view(plan)
+            mr := jx_obj_get_i64(step_j, "max_results", 200)
+            mut gdb := db_new(2048)
+            unsafe {
+                tp := full_txt as i64
+                tn := str_len(full_txt)
+                mut pos := 0
+                mut lno := 1
+                mut hits := 0
+                while pos < tn and hits < mr {
+                    nl := rxp_find_byte_avx2(tp, tn, pos, 10)
+                    le := if nl < 0 { tn } else { nl }
+                    mut ce := le
+                    if ce > pos and ptr_read_u8(tp, ce - 1) == 13 { ce -= 1 }
+                    mut hit := false
+                    if pv.mode >= 1 and pv.mode <= 4 {
+                        cp := rxp_find_candidate_v(pv, tp + pos, ce - pos, 0)
+                        if cp >= 0 {
+                            hit = if pv.need_verify {
+                                rxp_match_line_raw_ptr(pv.rx_code_p, pv.rx_clen, pv.rx_has_sa, pv.rx_ci, tp + pos, ce - pos, fuel_p)
+                            } else { true }
+                        }
+                    } else if pv.mode == 5 {
+                        hit = rxp_match_line_raw_ptr(pv.rx_code_p, pv.rx_clen, pv.rx_has_sa, pv.rx_ci, tp + pos, ce - pos, fuel_p)
+                    }
+                    if hit {
+                        if gdb.len > 0 { db_push_byte(mut gdb, 10) }
+                        db_push_i64(mut gdb, lno); db_push_str(mut gdb, ": ")
+                        db_push_raw(mut gdb, tp + pos, ce - pos)
+                        hits += 1
+                    }
+                    lno += 1
+                    if nl < 0 { break }
+                    pos = nl + 1
+                }
+            }
+            rxp_free(move plan)
+            res_txt = db_take_str(move gdb)
+        } else if sl > 1 or el > 0 or num {
+            mut sdb := db_new(4096)
+            unsafe {
+                tp := full_txt as i64
+                tn := str_len(full_txt)
+                mut pos := 0
+                mut lno := 1
+                while lno < sl and pos < tn {
+                    nl := rxp_find_byte_avx2(tp, tn, pos, 10)
+                    if nl < 0 { pos = tn; break }
+                    pos = nl + 1
+                    lno += 1
+                }
+                mut em := 0
+                while pos < tn and (el <= 0 or lno <= el) {
+                    nl := rxp_find_byte_avx2(tp, tn, pos, 10)
+                    le := if nl < 0 { tn } else { nl }
+                    mut ce := le
+                    if ce > pos and ptr_read_u8(tp, ce - 1) == 13 { ce -= 1 }
+                    if em > 0 { db_push_byte(mut sdb, 10) }
+                    if num { db_push_i64(mut sdb, lno); db_push_str(mut sdb, ": ") }
+                    db_push_raw(mut sdb, tp + pos, ce - pos)
+                    em += 1
+                    lno += 1
+                    if nl < 0 { break }
+                    pos = nl + 1
+                }
+            }
+            res_txt = db_take_str(move sdb)
+        }
+        return (true, op, _nx_postprocess_step(step_j, true, res_txt, fuel_p))
     }
 
     if str_eq(op, "create_file") {
@@ -764,6 +1117,7 @@ fn _nx_run_step(mut hub: HbHub, base_cwd: str, step_j: str, step_cap: i64, t_dea
         scwd := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "cwd"))
         to_s := _nx_rem_s(t_deadline, jx_obj_get_i64(step_j, "timeout", 30), 120)
         chk := jx_obj_get_bool(step_j, "check", false)
+        raw_ansi := jx_obj_get_bool(step_j, "raw_ansi", false)
         sr := tk_sh(cmd, scwd, to_s * 1000)
         mut db := db_new(str_len(sr.stdout) + str_len(sr.stderr) + 64)
         if sr.exit_code != 0 or sr.timed_out {
@@ -771,14 +1125,16 @@ fn _nx_run_step(mut hub: HbHub, base_cwd: str, step_j: str, step_cap: i64, t_dea
             if sr.timed_out { db_push_str(mut db, " TIMEOUT") }
             db_push_str(mut db, "]\n")
         }
-        if str_len(sr.stdout) > 0 { db_push_str(mut db, sr.stdout) }
-        if str_len(sr.stderr) > 0 {
+        s_out := if raw_ansi { sr.stdout } else { _nx_scrub_ansi_cr(sr.stdout) }
+        s_err := if raw_ansi { sr.stderr } else { _nx_scrub_ansi_cr(sr.stderr) }
+        if str_len(s_out) > 0 { db_push_str(mut db, s_out) }
+        if str_len(s_err) > 0 {
             if db.len > 0 { db_push_str(mut db, "\n[stderr]\n") }
-            db_push_str(mut db, sr.stderr)
+            db_push_str(mut db, s_err)
         }
         out_txt := db_take_str(move db)
         ok_step := if chk { sr.ok_flag } else { not sr.timed_out }
-        return (ok_step, op, out_txt)
+        return (ok_step, op, _nx_postprocess_step(step_j, ok_step, out_txt, fuel_p))
     }
 
     if str_eq(op, "mcp_servers") {
@@ -798,6 +1154,12 @@ fn _nx_run_step(mut hub: HbHub, base_cwd: str, step_j: str, step_cap: i64, t_dea
         return (true, op, _nx_format_mcp_search_compact(raw))
     }
 
+    if str_eq(op, "mcp_stubs") {
+        srv := jx_obj_get_str(step_j, "server")
+        lim := jx_obj_get_i64(step_j, "limit", 120)
+        return (true, op, _nx_postprocess_step(step_j, true, hb_stubs_str(mut hub, srv, lim), fuel_p))
+    }
+
     if str_eq(op, "mcp_describe") {
         tgt := jx_obj_get_str(step_j, "target")
         tl := jx_obj_get_str(step_j, "tool")
@@ -807,15 +1169,7 @@ fn _nx_run_step(mut hub: HbHub, base_cwd: str, step_j: str, step_cap: i64, t_dea
     }
 
     if str_eq(op, "mcp_call") {
-        mut srv := jx_obj_get_str(step_j, "server")
-        mut tl := jx_obj_get_str(step_j, "tool")
-        if str_len(tl) == 0 {
-            sl := str_find_byte(srv, 47, 0)
-            if sl >= 0 {
-                tl = str_slice(srv, sl + 1, str_len(srv))
-                srv = str_slice(srv, 0, sl)
-            }
-        }
+        (srv, tl) := _nx_split_srv_tool(step_j)
         if str_len(srv) == 0 or str_len(tl) == 0 {
             return (false, op, "Missing 'server' or 'tool' (or 'server/tool')")
         }
@@ -828,14 +1182,14 @@ fn _nx_run_step(mut hub: HbHub, base_cwd: str, step_j: str, step_cap: i64, t_dea
         if str_len(res) >= 10 and str_eq(str_slice(res, 0, 10), "__ISERR__:") {
             return (false, op, str_slice(res, 10, str_len(res)))
         }
-        return (true, op, res)
+        return (true, op, _nx_postprocess_step(step_j, true, res, fuel_p))
     }
 
     return (false, op, f"Unknown ax_exec op '{op}'")
 }
 
 @shield
-fn nx_exec(mut hub: HbHub, base_cwd: str, ops_raw: str, max_out: i64 = 24000, timeout_s: i64 = 60) -> NxOutcome {
+fn nx_exec(mut hub: HbHub, ostore: OutStore, base_cwd: str, ops_raw: str, max_out: i64 = 24000, timeout_s: i64 = 60) -> NxOutcome {
     mut to_clamped := timeout_s
     if to_clamped < 1 { to_clamped = 1 }
     if to_clamped > 150 { to_clamped = 150 }
@@ -869,48 +1223,66 @@ fn nx_exec(mut hub: HbHub, base_cwd: str, ops_raw: str, max_out: i64 = 24000, ti
 
     if ic == 1 {
         it0 := svec_get(items, 0)
-        (ok0, _, out0) := _nx_run_step(mut hub, base_cwd, it0, max_out, t_deadline)
+        (ok0, _, out0) := _nx_run_step(mut hub, ostore, base_cwd, it0, max_out, t_deadline)
         svec_free(move items)
         return NxOutcome(ok_all = ok0, text = out0)
     }
 
     mut outs := svec_new(ic + 2, 1024)
+    mut var_names := svec_new(8, 128)
+    mut var_vals := svec_new(8, 1024)
+    mut vis_idx := ibuf_new(ic + 2)
+    mut vis_ok := ibuf_new(ic + 2)
+    mut vis_ops := svec_new(ic + 2, 256)
+    mut vis_outs := svec_new(ic + 2, 2048)
     mut prev_out := ""
-    mut db := db_new(ic * 512 + 256)
     mut all_ok := true
-    mut step_cap := max_out / ic
-    if step_cap < 1024 { step_cap = 1024 }
+    // No artificial step_cap starvation (`max_out / ic` removed!): each step gets full `max_out`; total response goes through Zero-Loss OutStore spillover!
+    step_cap := max_out
+    sc_main := wf_main_scratch(hub.api)
+    mut fuel_p := 0
+    unsafe { fuel_p = ptr_read_i64(sc_main, 6) }
+
     mut i := 0
     while i < ic {
         if clock_ns() >= t_deadline {
             all_ok = false
-            if i > 0 { db_push_byte(mut db, 10) }
-            db_push_str(mut db, f"=== [{i}] ERROR timeout ===\nBatch timed out after {to_clamped}s (completed {i}/{ic} ops).")
+            ibuf_push(vis_idx, i); ibuf_push(vis_ok, 0)
+            svec_push(mut vis_ops, "timeout")
+            svec_push(mut vis_outs, f"Batch timed out after {to_clamped}s (completed {i}/{ic} ops).")
             break
         }
 
         // Detect maximal contiguous wave `[i .. w_end)` of independent pure read-only ops for multi-core parallel execution!
-        op_i := jx_obj_get_str(svec_get(items, i), "op")
+        it_i := svec_get(items, i)
+        op_i := jx_obj_get_str(it_i, "op")
         mut w_end := i
         mut has_heavy := false
+        mut wave_vars := svec_new(8, 128)
         if _nx_is_readonly_op(op_i) {
             if _nx_is_heavy_ro_op(op_i) { has_heavy = true }
+            as_i := jx_obj_get_str(it_i, "as")
+            if str_len(as_i) > 0 { svec_push(mut wave_vars, as_i) }
             w_end = i + 1
             while w_end < ic and (w_end - i) < 32 {
                 it_w := svec_get(items, w_end)
                 op_w := jx_obj_get_str(it_w, "op")
                 if not _nx_is_readonly_op(op_w) { break }
-                if _nx_has_intra_wave_ref(it_w, i, w_end) { break }
+                if _nx_has_intra_wave_ref(it_w, i, w_end, wave_vars) { break }
                 if _nx_is_heavy_ro_op(op_w) { has_heavy = true }
+                as_w := jx_obj_get_str(it_w, "as")
+                if str_len(as_w) > 0 { svec_push(mut wave_vars, as_w) }
                 w_end += 1
             }
         }
+        svec_free(move wave_vars)
+
         wn := w_end - i
         if wn >= 2 and (has_heavy or wn >= 4) {
             mut w_steps := svec_new(wn, wn * 128)
             mut wi := 0
             while wi < wn {
-                svec_push(mut w_steps, _nx_subst_refs(svec_get(items, i + wi), prev_out, outs))
+                svec_push(mut w_steps, _nx_subst_refs(svec_get(items, i + wi), prev_out, outs, var_names, var_vals))
                 wi += 1
             }
             mut ran_wave := false
@@ -936,7 +1308,7 @@ fn nx_exec(mut hub: HbHub, base_cwd: str, ops_raw: str, max_out: i64 = 24000, ti
                 ptr_write_i64(jctx, 5, step_cap)
                 ptr_write_i64(jctx, 6, t_deadline)
                 ptr_write_i64(jctx, 7, slots)
-                ran_wave = par_dispatch(hub.api, wf_main_scratch(hub.api), fn_addr(_nx_wave_par_worker), jctx, wn)
+                ran_wave = par_dispatch(hub.api, sc_main, fn_addr(_nx_wave_par_worker), jctx, wn)
                 if ran_wave {
                     wi = 0
                     while wi < wn {
@@ -952,14 +1324,16 @@ fn nx_exec(mut hub: HbHub, base_cwd: str, ops_raw: str, max_out: i64 = 24000, ti
                         if not ok_s { all_ok = false }
                         svec_push(mut outs, out_s)
                         prev_out = out_s
-                        abs_i := i + wi
-                        if abs_i > 0 { db_push_byte(mut db, 10) }
-                        if ok_s {
-                            db_push_str(mut db, f"=== [{abs_i}] {op_nm} ===\n")
-                        } else {
-                            db_push_str(mut db, f"=== [{abs_i}] ERROR {op_nm} ===\n")
+                        sj_w := svec_get(w_steps, wi)
+                        as_nm := jx_obj_get_str(sj_w, "as")
+                        if str_len(as_nm) > 0 { svec_push(mut var_names, as_nm); svec_push(mut var_vals, out_s) }
+                        is_sil := jx_obj_get_bool(sj_w, "silent", false) or jx_obj_get_bool(sj_w, "hide", false)
+                        if not is_sil or not ok_s {
+                            ibuf_push(vis_idx, i + wi)
+                            ibuf_push(vis_ok, if ok_s { 1 } else { 0 })
+                            svec_push(mut vis_ops, op_nm)
+                            svec_push(mut vis_outs, out_s)
                         }
-                        db_push_str(mut db, out_s)
                         wi += 1
                     }
                 }
@@ -974,35 +1348,45 @@ fn nx_exec(mut hub: HbHub, base_cwd: str, ops_raw: str, max_out: i64 = 24000, ti
         }
 
         if str_eq(op_i, "mcp_call") {
-            s0 := _nx_subst_refs(svec_get(items, i), prev_out, outs)
+            s0 := _nx_subst_refs(it_i, prev_out, outs, var_names, var_vals)
             (srv0, tl0) := _nx_split_srv_tool(s0)
             sidx := if str_len(srv0) > 0 and str_len(tl0) > 0 { hb_find_stdio_server(hub, srv0) } else { -1 }
             if sidx >= 0 {
+                mut m_steps := svec_new(8, 512)
                 mut m_tools := svec_new(8, 256)
                 mut m_args := svec_new(8, 512)
+                mut m_vars := svec_new(8, 128)
+                svec_push(mut m_steps, s0)
                 svec_push(mut m_tools, tl0)
                 svec_push(mut m_args, jx_obj_get_raw(s0, "arguments"))
+                as0 := jx_obj_get_str(s0, "as")
+                if str_len(as0) > 0 { svec_push(mut m_vars, as0) }
                 mut max_to := jx_obj_get_i64(s0, "timeout", 60)
                 mut m_end := i + 1
                 while m_end < ic and (m_end - i) < 64 {
                     it_m := svec_get(items, m_end)
                     if not str_eq(jx_obj_get_str(it_m, "op"), "mcp_call") { break }
-                    if _nx_has_intra_wave_ref(it_m, i, m_end) { break }
-                    sm := _nx_subst_refs(it_m, prev_out, outs)
+                    if _nx_has_intra_wave_ref(it_m, i, m_end, m_vars) { break }
+                    sm := _nx_subst_refs(it_m, prev_out, outs, var_names, var_vals)
                     (srvm, tlm) := _nx_split_srv_tool(sm)
                     if str_len(srvm) == 0 or str_len(tlm) == 0 or hb_find_stdio_server(hub, srvm) != sidx { break }
+                    svec_push(mut m_steps, sm)
                     svec_push(mut m_tools, tlm)
                     svec_push(mut m_args, jx_obj_get_raw(sm, "arguments"))
+                    asm := jx_obj_get_str(sm, "as")
+                    if str_len(asm) > 0 { svec_push(mut m_vars, asm) }
                     mto := jx_obj_get_i64(sm, "timeout", 60)
                     if mto > max_to { max_to = mto }
                     m_end += 1
                 }
+                svec_free(move m_vars)
                 mn := m_end - i
                 if mn >= 2 {
                     mut pres := hb_call_batch_stdio(mut hub, sidx, m_tools, m_args, _nx_rem_s(t_deadline, max_to, 120))
                     mut mi := 0
                     while mi < mn {
                         cres := svec_get(pres, mi)
+                        sm_i := svec_get(m_steps, mi)
                         mut ok_m := true
                         mut out_m := ""
                         if str_eq(cres, "__ERR_CALL__") {
@@ -1012,47 +1396,74 @@ fn nx_exec(mut hub: HbHub, base_cwd: str, ops_raw: str, max_out: i64 = 24000, ti
                             ok_m = false
                             out_m = "" + str_slice(cres, 10, str_len(cres))
                         } else {
-                            out_m = "" + cres
+                            out_m = _nx_postprocess_step(sm_i, true, "" + cres, fuel_p)
                         }
                         if not ok_m { all_ok = false }
                         svec_push(mut outs, out_m)
                         prev_out = out_m
-                        abs_i := i + mi
-                        if abs_i > 0 { db_push_byte(mut db, 10) }
-                        if ok_m {
-                            db_push_str(mut db, f"=== [{abs_i}] mcp_call ===\n")
-                        } else {
-                            db_push_str(mut db, f"=== [{abs_i}] ERROR mcp_call ===\n")
+                        as_m := jx_obj_get_str(sm_i, "as")
+                        if str_len(as_m) > 0 { svec_push(mut var_names, as_m); svec_push(mut var_vals, out_m) }
+                        is_sil := jx_obj_get_bool(sm_i, "silent", false) or jx_obj_get_bool(sm_i, "hide", false)
+                        if not is_sil or not ok_m {
+                            ibuf_push(vis_idx, i + mi)
+                            ibuf_push(vis_ok, if ok_m { 1 } else { 0 })
+                            svec_push(mut vis_ops, "mcp_call")
+                            svec_push(mut vis_outs, out_m)
                         }
-                        db_push_str(mut db, out_m)
                         mi += 1
                     }
-                    svec_free(move pres)
-                    svec_free(move m_tools)
-                    svec_free(move m_args)
+                    svec_free(move pres); svec_free(move m_steps); svec_free(move m_tools); svec_free(move m_args)
                     i = m_end
                     continue
                 }
-                svec_free(move m_tools)
-                svec_free(move m_args)
+                svec_free(move m_steps); svec_free(move m_tools); svec_free(move m_args)
             }
         }
 
-        step_raw := _nx_subst_refs(svec_get(items, i), prev_out, outs)
-        (ok_s, op_nm, out_s) := _nx_run_step(mut hub, base_cwd, step_raw, step_cap, t_deadline)
+        step_raw := _nx_subst_refs(it_i, prev_out, outs, var_names, var_vals)
+        (ok_s, op_nm, out_s) := _nx_run_step(mut hub, ostore, base_cwd, step_raw, step_cap, t_deadline)
         if not ok_s { all_ok = false }
         svec_push(mut outs, out_s)
         prev_out = out_s
-        if i > 0 { db_push_byte(mut db, 10) }
-        if ok_s {
-            db_push_str(mut db, f"=== [{i}] {op_nm} ===\n")
-        } else {
-            db_push_str(mut db, f"=== [{i}] ERROR {op_nm} ===\n")
+        as_nm := jx_obj_get_str(step_raw, "as")
+        if str_len(as_nm) > 0 { svec_push(mut var_names, as_nm); svec_push(mut var_vals, out_s) }
+        is_sil := jx_obj_get_bool(step_raw, "silent", false) or jx_obj_get_bool(step_raw, "hide", false)
+        if not is_sil or not ok_s {
+            ibuf_push(vis_idx, i)
+            ibuf_push(vis_ok, if ok_s { 1 } else { 0 })
+            svec_push(mut vis_ops, op_nm)
+            svec_push(mut vis_outs, out_s)
         }
-        db_push_str(mut db, out_s)
         i += 1
     }
-    svec_free(move outs)
-    svec_free(move items)
-    return NxOutcome(ok_all = all_ok, text = db_take_str(move db))
+
+    vc := ibuf_len(vis_idx)
+    mut final_txt := "OK"
+    if vc == 1 {
+        if ibuf_get(vis_ok, 0) == 1 {
+            final_txt = "" + svec_get(vis_outs, 0)
+        } else {
+            final_txt = f"=== [{ibuf_get(vis_idx, 0)}] ERROR {svec_get(vis_ops, 0)} ===\n{svec_get(vis_outs, 0)}"
+        }
+    } else if vc >= 2 {
+        mut db := db_new(vc * 512 + 256)
+        mut vi := 0
+        while vi < vc {
+            if vi > 0 { db_push_byte(mut db, 10) }
+            if ibuf_get(vis_ok, vi) == 1 {
+                db_push_str(mut db, f"=== [{ibuf_get(vis_idx, vi)}] {svec_get(vis_ops, vi)} ===\n")
+            } else {
+                db_push_str(mut db, f"=== [{ibuf_get(vis_idx, vi)}] ERROR {svec_get(vis_ops, vi)} ===\n")
+            }
+            db_push_str(mut db, svec_get(vis_outs, vi))
+            vi += 1
+        }
+        final_txt = db_take_str(move db)
+    }
+
+    buf_free(move vis_idx); buf_free(move vis_ok)
+    svec_free(move vis_ops); svec_free(move vis_outs)
+    svec_free(move var_names); svec_free(move var_vals)
+    svec_free(move outs); svec_free(move items)
+    return NxOutcome(ok_all = all_ok, text = final_txt)
 }

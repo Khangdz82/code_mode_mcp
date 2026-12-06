@@ -73,6 +73,21 @@ fn _cm_text_result(text: str, is_error: bool, max_chars: i64 = 24000) -> str {
     return db_take_str(move db)
 }
 
+// Zero-loss spillover text response: when `text` exceeds `max_chars`, saves 100% untruncated copy in `ostore` (`out_N`)!
+fn _cm_text_result_spill(mut ostore: OutStore, text: str, is_error: bool, max_chars: i64 = 24000) -> str {
+    mut capped := text
+    if max_chars > 0 and jx_utf8_len(text) > max_chars {
+        oid := out_store_put(mut ostore, text)
+        capped = jx_truncate_utf8_with_id(text, max_chars, oid)
+    }
+    mut db := db_new(str_len(capped) * 2 + 128)
+    db_push_str(mut db, "{\"content\":[{\"type\":\"text\",\"text\":\"")
+    jx_push_escaped(mut db, capped)
+    db_push_str(mut db, "\"}],\"isError\":")
+    db_push_str(mut db, if is_error { "true}" } else { "false}" })
+    return db_take_str(move db)
+}
+
 fn _cm_rpc_ok(raw_id: str, result_raw: str) -> str {
     mut db := db_new(str_len(raw_id) + str_len(result_raw) + 48)
     db_push_str(mut db, "{\"jsonrpc\":\"2.0\",\"id\":")
@@ -97,8 +112,8 @@ fn _cm_rpc_err(raw_id: str, code: i64, msg: str) -> str {
 
 fn _cm_tools_list_json(hub: HbHub, dll_exists: bool) -> str {
     summary := _cm_upstream_summary(hub, dll_exists)
-    ax_desc := "Zero-Python pure Axon AVX2 batch (0ms startup, supports $prev/$0..$9 refs & HTML->text fetch). Ops: read,read_many(paths/paths_from),head,tail,stat,create_file,write,edit,multi_edit,diff,mkdir,cp,mv,rm,glob,grep,find_symbols,ls,tree,sh,fetch,mcp_servers,mcp_search,mcp_describe,mcp_call,mcp_reload. " + summary
-    py_desc := "Persistent Python REPL (vars/imports/cwd) + 42 globals: files/fs,glob,grep,ls,tree,find_symbols,sh/sh_many,fetch/fetch_text/web_search/download/port_open,read_json/write_json/read_csv/sqlite_query,parallel/pmap/bg,mcp.*,tools_help."
+    ax_desc := "Zero-Python AVX2 multi-core batch (0ms start; $prev/$0/$var, silent, filter/pick/head_lines/tail_lines/count_only, zero-loss read_out, max_output<=500k). Ops: read,read_many,read_symbol,repo_map,read_out,head,tail,stat,create_file,write,edit,multi_edit,diff,mkdir,cp,mv,rm,glob,grep,find_symbols,ls,tree,sh,fetch,mcp_servers,mcp_search,mcp_stubs,mcp_describe,mcp_call,mcp_reload. " + summary
+    py_desc := "Persistent Python REPL (vars/imports/cwd; max_output<=500k + zero-loss out_N spillover) + tools: read/read_symbol/repo_map/glob/grep/ls/tree/find_symbols/edit/diff/sh/fetch/pick/compact/snippet_*/sqlite_query/parallel/pmap/bg,mcp.*(stubs/parallel),tools_help."
     rst_desc := "Reset Python state & bg jobs (keeps cwd & warm MCPs)."
 
     mut db := db_new(2048)
@@ -112,7 +127,7 @@ fn _cm_tools_list_json(hub: HbHub, dll_exists: bool) -> str {
     return db_take_str(move db)
 }
 
-fn _cm_format_worker_result(resp_line: str, max_chars: i64 = 24000) -> str {
+fn _cm_format_worker_result(mut ostore: OutStore, resp_line: str, max_chars: i64 = 24000) -> str {
     ok_exec := jx_obj_get_bool(resp_line, "ok", false)
     stdout_s := jx_obj_get_str(resp_line, "stdout")
     stderr_s := jx_obj_get_str(resp_line, "stderr")
@@ -150,7 +165,7 @@ fn _cm_format_worker_result(resp_line: str, max_chars: i64 = 24000) -> str {
         db_push_byte(mut parts, 10)
         db_push_str(mut parts, err_s)
     }
-    return _cm_text_result(db_take_str(move parts), not ok_exec, max_chars)
+    return _cm_text_result_spill(mut ostore, db_take_str(move parts), not ok_exec, max_chars)
 }
 
 fn _cm_prewarm_mcp(mut hub: HbHub, selector: str) {
@@ -211,6 +226,7 @@ fn main() -> i32 {
     mut st_buf := db_new(65536)
     mut line_buf := db_new(65536)
     mut w_line := db_new(65536)
+    mut ostore := out_store_new()
     mut py_req_seq := 0
 
     while true {
@@ -240,7 +256,7 @@ fn main() -> i32 {
             mut rdb := db_new(1024)
             db_push_str(mut rdb, "{\"protocolVersion\":\"")
             jx_push_escaped(mut rdb, proto)
-            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"3.1.0-axon\"},\"instructions\":\"")
+            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"3.2.0-axon\"},\"instructions\":\"")
             jx_push_escaped(mut rdb, instr)
             db_push_str(mut rdb, "\"}")
             px_stdout_write_line(api, _cm_rpc_ok(raw_id, db_take_str(move rdb)))
@@ -272,10 +288,10 @@ fn main() -> i32 {
                 if to_s > 150 { to_s = 150 }
                 mut max_out := jx_obj_get_i64(targs, "max_output", 24000)
                 if max_out < 1000 { max_out = 1000 }
-                if max_out > 100000 { max_out = 100000 }
+                if max_out > 500000 { max_out = 500000 }
                 ops_raw := jx_obj_get_raw(targs, "ops")
-                nx := nx_exec(mut hub, last_cwd, ops_raw, max_out, to_s)
-                px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(nx.text, not nx.ok_all, max_out)))
+                nx := nx_exec(mut hub, ostore, last_cwd, ops_raw, max_out, to_s)
+                px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result_spill(mut ostore, nx.text, not nx.ok_all, max_out)))
             } else if str_eq(tname, "py_reset") {
                 px_proc_close(api, mut worker)
                 px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Python session reset.", false)))
@@ -298,7 +314,7 @@ fn main() -> i32 {
                 if to_s > 150 { to_s = 150 }
                 mut max_out := jx_obj_get_i64(targs, "max_output", 24000)
                 if max_out < 1000 { max_out = 1000 }
-                if max_out > 100000 { max_out = 100000 }
+                if max_out > 500000 { max_out = 500000 }
 
                 // Drain any unexpected stale output before sending a new request; respawn on desync or exit
                 mut need_spawn := not px_proc_is_alive(api, mut worker)
@@ -386,7 +402,7 @@ fn main() -> i32 {
 
                 if got_line {
                     w_resp := db_to_str(w_line)
-                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_format_worker_result(w_resp, max_out)))
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_format_worker_result(mut ostore, w_resp, max_out)))
                 } else if timed_out {
                     px_proc_close(api, mut worker)
                     px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(f"Timed out after {to_s}s. Python worker was stopped; session state was lost.", true)))
@@ -402,6 +418,7 @@ fn main() -> i32 {
         }
     }
 
+    out_store_free(move ostore)
     db_free(move w_line)
     db_free(move line_buf)
     db_free(move st_buf)

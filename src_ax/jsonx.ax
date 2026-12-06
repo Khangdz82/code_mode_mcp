@@ -549,13 +549,21 @@ fn jx_utf8_len(s: str) -> i64 {
     return chars
 }
 
-fn jx_truncate_utf8(text: str, limit: i64 = 50000) -> str {
+// UTF-8 safe head+tail middle truncation with optional zero-loss spillover handle (`out_id`)
+fn jx_truncate_utf8_with_id(text: str, max_chars: i64, out_id: str) -> str {
+    if max_chars <= 0 { return text }
     total_chars := jx_utf8_len(text)
-    if total_chars <= limit { return text }
-    half := limit / 2
+    if total_chars <= max_chars { return text }
+
+    mut half := if max_chars > 256 {
+        (max_chars - (if str_len(out_id) > 0 { 96 } else { 48 })) / 2
+    } else {
+        max_chars / 2
+    }
+    if half < 4 { half = 4 }
     n := str_len(text)
 
-    // Find byte index after `half` codepoints
+    // Find byte index `half` codepoints from start
     mut head_end := 0
     mut hc := 0
     while head_end < n and hc < half {
@@ -594,12 +602,254 @@ fn jx_truncate_utf8(text: str, limit: i64 = 50000) -> str {
     tail_s := str_slice(text, tail_start, n)
     omitted := total_chars - jx_utf8_len(head_s) - jx_utf8_len(tail_s)
 
-    mut db := db_new(str_len(head_s) + str_len(tail_s) + 64)
+    mut db := db_new(str_len(head_s) + str_len(tail_s) + 128)
     db_push_str(mut db, head_s)
     db_push_str(mut db, "\n... [truncated ")
     db_push_i64(mut db, omitted)
-    db_push_str(mut db, " chars] ...\n")
+    if str_len(out_id) > 0 {
+        db_push_str(mut db, " chars | full=")
+        db_push_str(mut db, out_id)
+        db_push_str(mut db, ": read_out] ...\n")
+    } else {
+        db_push_str(mut db, " chars] ...\n")
+    }
     db_push_str(mut db, tail_s)
+    return db_take_str(move db)
+}
+
+fn jx_truncate_utf8(text: str, max_chars: i64) -> str {
+    return jx_truncate_utf8_with_id(text, max_chars, "")
+}
+
+// --- Native Zero-Python JSON Field Projector (`jx_pick_json`) ---
+
+fn _jx_parse_nonneg_int(s: str) -> i64 {
+    n := str_len(s)
+    if n <= 0 or n > 9 { return -1 }
+    mut v := 0
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b < 48 or b > 57 { return -1 }
+        v = v * 10 + (b - 48)
+        i += 1
+    }
+    return v
+}
+
+fn _jx_eval_path_rec(cur_raw: str, path: str, pos: i64, depth: i64) -> str {
+    if depth > 16 { return "null" }
+    p0 := jx_skip_ws(cur_raw, 0)
+    if p0 >= str_len(cur_raw) { return "null" }
+    cur := if p0 > 0 { str_slice(cur_raw, p0, str_len(cur_raw)) } else { cur_raw }
+    plen := str_len(path)
+    if pos >= plen { return jx_minify(cur) }
+
+    dot := str_find_byte(path, 46, pos)
+    seg_end := if dot < 0 { plen } else { dot }
+    next_pos := if dot < 0 { plen } else { dot + 1 }
+    seg := str_slice(path, pos, seg_end)
+    slen := str_len(seg)
+    if slen == 0 { return _jx_eval_path_rec(cur, path, next_pos, depth + 1) }
+
+    // Array wildcard `key[]` or `[]`
+    if slen >= 2 and str_byte(seg, slen - 2) == 91 and str_byte(seg, slen - 1) == 93 {
+        key := str_slice(seg, 0, slen - 2)
+        arr_raw := if str_len(key) > 0 {
+            if str_byte(cur, 0) == 123 { jx_obj_get_raw(cur, key) } else { "" }
+        } else { cur }
+        ap0 := jx_skip_ws(arr_raw, 0)
+        if ap0 >= str_len(arr_raw) or str_byte(arr_raw, ap0) != 91 { return "[]" }
+        mut items := jx_arr_items(str_slice(arr_raw, ap0, str_len(arr_raw)))
+        ic := svec_len(items)
+        mut adb := db_new(ic * 32 + 16)
+        db_push_byte(mut adb, 91)
+        mut i := 0
+        while i < ic {
+            if i > 0 { db_push_byte(mut adb, 44) }
+            db_push_str(mut adb, _jx_eval_path_rec(svec_get(items, i), path, next_pos, depth + 1))
+            i += 1
+        }
+        db_push_byte(mut adb, 93)
+        svec_free(move items)
+        return db_take_str(move adb)
+    }
+
+    // Indexed array segment `key[0]` or pure `[0]` or `0`
+    lb := str_find_byte(seg, 91, 0)
+    if lb >= 0 and str_byte(seg, slen - 1) == 93 {
+        idx_v := _jx_parse_nonneg_int(str_slice(seg, lb + 1, slen - 1))
+        if idx_v < 0 { return "null" }
+        key := str_slice(seg, 0, lb)
+        arr_raw := if str_len(key) > 0 {
+            if str_byte(cur, 0) == 123 { jx_obj_get_raw(cur, key) } else { "" }
+        } else { cur }
+        ap0 := jx_skip_ws(arr_raw, 0)
+        if ap0 >= str_len(arr_raw) or str_byte(arr_raw, ap0) != 91 { return "null" }
+        mut items := jx_arr_items(str_slice(arr_raw, ap0, str_len(arr_raw)))
+        mut chosen := "null"
+        if idx_v < svec_len(items) { chosen = "" + svec_get(items, idx_v) }
+        svec_free(move items)
+        return _jx_eval_path_rec(chosen, path, next_pos, depth + 1)
+    }
+
+    if str_byte(cur, 0) == 91 {
+        idx_v := _jx_parse_nonneg_int(seg)
+        if idx_v < 0 { return "null" }
+        mut items := jx_arr_items(cur)
+        mut chosen := "null"
+        if idx_v < svec_len(items) { chosen = "" + svec_get(items, idx_v) }
+        svec_free(move items)
+        return _jx_eval_path_rec(chosen, path, next_pos, depth + 1)
+    }
+    if str_byte(cur, 0) != 123 { return "null" }
+    val := jx_obj_get_raw(cur, seg)
+    if str_len(val) == 0 { return "null" }
+    return _jx_eval_path_rec(val, path, next_pos, depth + 1)
+}
+
+// Project comma-separated JSON paths (e.g. `"total,items[].name,items[0].id"`) from a JSON payload.
+// Returns `""` if input is not a JSON object/array (caller keeps original text safely).
+fn jx_pick_json(raw_json: str, spec: str) -> str {
+    p0 := jx_skip_ws(raw_json, 0)
+    if p0 >= str_len(raw_json) { return "" }
+    b0 := str_byte(raw_json, p0)
+    if b0 != 123 and b0 != 91 { return "" }
+    clean := if p0 > 0 { str_slice(raw_json, p0, str_len(raw_json)) } else { raw_json }
+
+    // Split `spec` by commas into trimmed paths
+    mut paths := svec_new(8, 128)
+    sn := str_len(spec)
+    mut pos := 0
+    while pos <= sn {
+        mut cm := str_find_byte(spec, 44, pos)
+        if cm < 0 { cm = sn }
+        mut l := pos
+        mut r := cm
+        while l < r and (str_byte(spec, l) == 32 or str_byte(spec, l) == 9) { l += 1 }
+        while r > l and (str_byte(spec, r - 1) == 32 or str_byte(spec, r - 1) == 9) { r -= 1 }
+        if r > l { svec_push(mut paths, "" + str_slice(spec, l, r)) }
+        if cm >= sn { break }
+        pos = cm + 1
+    }
+    pc := svec_len(paths)
+    if pc == 0 { svec_free(move paths); return "" }
+    if pc == 1 {
+        res := _jx_eval_path_rec(clean, svec_get(paths, 0), 0, 0)
+        svec_free(move paths)
+        return res
+    }
+    mut db := db_new(256)
+    db_push_byte(mut db, 123)
+    mut i := 0
+    while i < pc {
+        pk := svec_get(paths, i)
+        pv := _jx_eval_path_rec(clean, pk, 0, 0)
+        jx_kv_raw(mut db, pk, pv)
+        i += 1
+    }
+    db_push_byte(mut db, 125)
+    svec_free(move paths)
+    return db_take_str(move db)
+}
+
+// --- Zero-Loss In-Memory Output Spillover Ring Buffer (`OutStore`, 8 slots, max 4MB/slot) ---
+
+struct OutStore {
+    seq: i64
+    slots: i64 // raw i64[8*3]: [k*3+0]=id_num, [k*3+1]=ptr, [k*3+2]=len
+}
+
+fn out_store_new() -> OutStore {
+    unsafe {
+        p := mem_alloc_aligned(8 * 3 * 8)
+        if p != 0 { mem_set(p, 0, 8 * 3 * 8) }
+        return OutStore(seq = 0, slots = p)
+    }
+}
+
+fn out_store_free(move st: OutStore) {
+    if st.slots == 0 { return }
+    unsafe {
+        mut k := 0
+        while k < 8 {
+            p := ptr_read_i64(st.slots, k * 3 + 1)
+            if p != 0 { mem_free_aligned(p) }
+            k += 1
+        }
+        mem_free_aligned(st.slots)
+    }
+}
+
+fn out_store_put(mut st: OutStore, text: str) -> str {
+    if st.slots == 0 { return "" }
+    n := str_len(text)
+    if n <= 0 { return "" }
+    mut cap_n := if n > 4194304 { 4194304 } else { n }
+    while cap_n > 0 and cap_n < n and (str_byte(text, cap_n) & 0xC0) == 0x80 { cap_n -= 1 }
+    st.seq = st.seq + 1
+    slot := (st.seq - 1) & 7
+    unsafe {
+        old_p := ptr_read_i64(st.slots, slot * 3 + 1)
+        if old_p != 0 { mem_free_aligned(old_p) }
+        np := mem_alloc_aligned(cap_n + 1)
+        if np == 0 {
+            ptr_write_i64(st.slots, slot * 3, 0)
+            ptr_write_i64(st.slots, slot * 3 + 1, 0)
+            ptr_write_i64(st.slots, slot * 3 + 2, 0)
+            return ""
+        }
+        mem_copy(np, text as i64, cap_n)
+        ptr_write_u8(np, cap_n, 0)
+        ptr_write_i64(st.slots, slot * 3, st.seq)
+        ptr_write_i64(st.slots, slot * 3 + 1, np)
+        ptr_write_i64(st.slots, slot * 3 + 2, cap_n)
+    }
+    return f"out_{st.seq}"
+}
+
+fn out_store_get(st: OutStore, id_raw: str) -> (bool, str) {
+    if st.slots == 0 or st.seq <= 0 { return (false, "") }
+    mut want := st.seq
+    if str_len(id_raw) > 0 and not str_eq(id_raw, "last") {
+        mut num_s := id_raw
+        if str_starts_with(num_s, "out_") { num_s = str_slice(num_s, 4, str_len(num_s)) }
+        want = _jx_parse_nonneg_int(num_s)
+        if want <= 0 { return (false, "") }
+    }
+    unsafe {
+        mut k := 0
+        while k < 8 {
+            if ptr_read_i64(st.slots, k * 3) == want {
+                p := ptr_read_i64(st.slots, k * 3 + 1)
+                ln := ptr_read_i64(st.slots, k * 3 + 2)
+                if p == 0 or ln <= 0 { return (false, "") }
+                mut db := db_new(ln + 4)
+                db_push_raw(mut db, p, ln)
+                return (true, db_take_str(move db))
+            }
+            k += 1
+        }
+    }
+    return (false, "")
+}
+
+fn out_store_list(st: OutStore) -> str {
+    if st.slots == 0 or st.seq <= 0 { return "(no saved outputs)" }
+    mut db := db_new(256)
+    unsafe {
+        mut k := 0
+        while k < 8 {
+            id_v := ptr_read_i64(st.slots, k * 3)
+            ln := ptr_read_i64(st.slots, k * 3 + 2)
+            if id_v > 0 and ln > 0 {
+                if db.len > 0 { db_push_byte(mut db, 10) }
+                db_push_str(mut db, f"out_{id_v} ({ln} B)")
+            }
+            k += 1
+        }
+    }
+    if db.len == 0 { db_free(move db); return "(no saved outputs)" }
     return db_take_str(move db)
 }
 
@@ -650,4 +900,12 @@ fn test_jsonx_roundtrip() {
     trunc := jx_truncate_utf8("line1\nline2\nline3\nline4\n", 14)
     assert(str_find(trunc, "... [truncated ", 0) >= 0)
     assert(str_eq(jx_minify("{\n  \"k\": \"a  b\",\n  \"n\": 1\n}"), "{\"k\":\"a  b\",\"n\":1}"))
+    pj := "{\"total\":2,\"items\":[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"}]}"
+    assert(str_eq(jx_pick_json(pj, "items[].name"), "[\"a\",\"b\"]"))
+    assert(str_eq(jx_pick_json(pj, "total,items[1].id"), "{\"total\":2,\"items[1].id\":2}"))
+    mut os_t := out_store_new()
+    oid := out_store_put(mut os_t, "hello spillover")
+    (ok_o, val_o) := out_store_get(os_t, oid)
+    assert(ok_o and str_eq(val_o, "hello spillover"))
+    out_store_free(move os_t)
 }

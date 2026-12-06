@@ -606,16 +606,37 @@ class GrepResults(list):
                 seen.append(f)
         return seen
 
-    def format(self, max_lines=100, max_line_chars=280):
+    def format(self, max_lines=100, max_line_chars=280, grouped=True):
+        slice_items = self[:max_lines]
         lines = []
-        for m in self[:max_lines]:
-            if isinstance(m, dict):
-                txt = m["text"]
-                if max_line_chars and len(txt) > max_line_chars:
-                    txt = txt[:max_line_chars] + f" ... [+{len(txt) - max_line_chars} chars]"
-                lines.append(f"{m['file']}:{m['line']}: {txt}")
-            else:
+        i = 0
+        n = len(slice_items)
+        while i < n:
+            m = slice_items[i]
+            if not isinstance(m, dict):
                 lines.append(str(m))
+                i += 1
+                continue
+            if grouped:
+                f = m["file"]
+                j = i + 1
+                while j < n and isinstance(slice_items[j], dict) and slice_items[j]["file"] == f:
+                    j += 1
+                if j - i >= 2:
+                    lines.append(f"@{f}")
+                    for k in range(i, j):
+                        mk = slice_items[k]
+                        txt = mk["text"]
+                        if max_line_chars and len(txt) > max_line_chars:
+                            txt = txt[:max_line_chars] + f" ... [+{len(txt) - max_line_chars} chars]"
+                        lines.append(f"{mk['line']}: {txt}")
+                    i = j
+                    continue
+            txt = m["text"]
+            if max_line_chars and len(txt) > max_line_chars:
+                txt = txt[:max_line_chars] + f" ... [+{len(txt) - max_line_chars} chars]"
+            lines.append(f"{m['file']}:{m['line']}: {txt}")
+            i += 1
         if len(self) > max_lines:
             lines.append(f"... [{len(self) - max_lines} more match(es)]")
         return "\n".join(lines)
@@ -995,12 +1016,31 @@ def _popen_kwargs(cwd, env, shell):
     return kwargs
 
 
-def sh(cmd, cwd=None, timeout=60, env=None, check=False, shell=None):
-    """Run a shell command with UTF-8 output and safe process-tree timeout cleanup."""
+_ANSI_RX = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+
+
+def _scrub_ansi_cr(text):
+    if not text or ("\x1b" not in text and "\r" not in text):
+        return text
+    if "\x1b" in text:
+        text = _ANSI_RX.sub("", text)
+    if "\r" in text:
+        text = text.replace("\r\n", "\n")
+        if "\r" in text:
+            text = "\n".join(line.rsplit("\r", 1)[-1] for line in text.split("\n"))
+    return text
+
+
+def sh(cmd, cwd=None, timeout=60, env=None, check=False, shell=None, raw_ansi=False):
+    """Run a shell command with UTF-8 output, ANSI/progress scrubbing, and safe timeout cleanup."""
     import subprocess
     use_shell = isinstance(cmd, str) if shell is None else bool(shell)
     t0 = time.perf_counter()
-    proc = subprocess.Popen(cmd, **_popen_kwargs(cwd, env, use_shell))
+    kw = _popen_kwargs(cwd, env, use_shell)
+    kw.pop("text", None)
+    kw.pop("encoding", None)
+    kw.pop("errors", None)
+    proc = subprocess.Popen(cmd, **kw)
     timed_out = False
     try:
         out, err = proc.communicate(timeout=timeout)
@@ -1008,13 +1048,19 @@ def sh(cmd, cwd=None, timeout=60, env=None, check=False, shell=None):
         timed_out = True
         _kill_process_tree(proc)
         out, err = proc.communicate()
-        err = (err or "") + f"\n[Timed out after {timeout}s]"
     duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+    out_s = (out or b"").decode("utf-8", errors="replace") if isinstance(out, (bytes, bytearray)) else (out or "")
+    err_s = (err or b"").decode("utf-8", errors="replace") if isinstance(err, (bytes, bytearray)) else (err or "")
+    if timed_out:
+        err_s += f"\n[Timed out after {timeout}s]"
+    if not raw_ansi:
+        out_s = _scrub_ansi_cr(out_s)
+        err_s = _scrub_ansi_cr(err_s)
     res = ShellResult(
         cmd=cmd,
         returncode=-1 if timed_out else proc.returncode,
-        stdout=out or "",
-        stderr=err or "",
+        stdout=out_s,
+        stderr=err_s,
         duration_ms=duration_ms,
         timed_out=timed_out,
     )
@@ -1135,7 +1181,7 @@ def find_symbols(path=".", kind=None, limit=300):
                             break
             except (OSError, SyntaxError):
                 pass
-        elif ext in (".ax", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java"):
+        elif ext in (".ax", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp"):
             try:
                 with open(abs_p, "r", encoding="utf-8", errors="replace") as fh:
                     text = fh.read()
@@ -1159,6 +1205,343 @@ def find_symbols(path=".", kind=None, limit=300):
             break
     out.sort(key=lambda item: (item["file"], item["line"]))
     return out[:limit]
+
+
+_CODE_EXTS = frozenset({".py", ".ax", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp"})
+
+
+def _find_brace_end_py(lines, start_idx):
+    depth = 0
+    paren = 0
+    seen_brace = False
+    in_dstr = False
+    in_bcmt = False
+    for li in range(start_idx, len(lines)):
+        line = lines[li]
+        n = len(line)
+        i = 0
+        while i < n:
+            ch = line[i]
+            if in_bcmt:
+                if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                    in_bcmt = False
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if in_dstr:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                elif ch == '"':
+                    in_dstr = False
+                    i += 1
+                else:
+                    i += 1
+                continue
+            if ch == "/" and i + 1 < n:
+                nx = line[i + 1]
+                if nx == "/":
+                    break
+                if nx == "*":
+                    in_bcmt = True
+                    i += 2
+                    continue
+            if ch == '"':
+                in_dstr = True
+                i += 1
+                continue
+            if ch == "'":
+                if i + 2 < n and line[i + 1] != "\\" and line[i + 2] == "'":
+                    i += 3
+                    continue
+                if i + 3 < n and line[i + 1] == "\\" and line[i + 3] == "'":
+                    i += 4
+                    continue
+                i += 1
+                continue
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "{":
+                depth += 1
+                seen_brace = True
+            elif ch == "}":
+                depth = max(0, depth - 1)
+                if seen_brace and depth == 0:
+                    return li
+            elif ch == ";" and not seen_brace and depth == 0 and paren == 0:
+                return li
+            i += 1
+    return len(lines) - 1
+
+
+def read_symbol(path, symbols, numbered=True):
+    """Extract exact full bodies of named functions/classes/structs (85-95% fewer tokens than reading whole files)."""
+    target = _resolve_path(path)
+    if isinstance(symbols, str):
+        targets = [s.strip() for s in symbols.split(",") if s.strip()]
+    else:
+        targets = [str(s).strip() for s in symbols if str(s).strip()]
+    if not targets:
+        raise ValueError("symbols must be non-empty")
+
+    with open(target, "r", encoding="utf-8", errors="replace") as fh:
+        src = fh.read()
+    lines = src.splitlines()
+    bn = os.path.basename(target)
+    ext = os.path.splitext(target)[1].lower()
+    matched_targets = set()
+    blocks = []
+
+    def _matches(name):
+        hit = False
+        for t in targets:
+            if any(c in t for c in "*?["):
+                if _glob_to_regex(t).match(name):
+                    matched_targets.add(t)
+                    hit = True
+            elif name == t:
+                matched_targets.add(t)
+                hit = True
+        return hit
+
+    if ext in (".py", ".pyi"):
+        tree_ast = ast.parse(src)
+        nodes = [n for n in ast.walk(tree_ast) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+        nodes.sort(key=lambda n: n.lineno)
+        for node in nodes:
+            if _matches(node.name):
+                s_lno = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
+                e_lno = getattr(node, "end_lineno", node.lineno)
+                kind = "class" if isinstance(node, ast.ClassDef) else "function"
+                hdr = f"@{bn}:{s_lno}-{e_lno} ({kind} {node.name})"
+                body = [f"{ln}: {lines[ln - 1]}" if numbered else lines[ln - 1] for ln in range(s_lno, min(e_lno, len(lines)) + 1)]
+                blocks.append("\n".join([hdr] + body))
+    else:
+        for idx, line in enumerate(lines):
+            m = _SYM_RX.match(line)
+            if not m:
+                continue
+            name = m.group("name")
+            if not _matches(name):
+                continue
+            s_idx = idx
+            back = 0
+            while back < 4 and s_idx > 0:
+                prev = lines[s_idx - 1].lstrip()
+                if prev.startswith("@") or prev.startswith("#["):
+                    s_idx -= 1
+                    back += 1
+                else:
+                    break
+            e_idx = _find_brace_end_py(lines, idx)
+            raw_k = m.group("kind")
+            kind = "class" if raw_k in ("class", "struct", "interface", "enum") else "function"
+            hdr = f"@{bn}:{s_idx + 1}-{e_idx + 1} ({kind} {name})"
+            body = [f"{ln + 1}: {lines[ln]}" if numbered else lines[ln] for ln in range(s_idx, e_idx + 1)]
+            blocks.append("\n".join([hdr] + body))
+
+    missing = [t for t in targets if t not in matched_targets]
+    if missing:
+        blocks.append("// not found: " + ", ".join(missing))
+    return "\n".join(blocks)
+
+
+def repo_map(path=".", glob_filter=None, limit_files=150, max_syms=12):
+    """Return a single ultra-compact directory-grouped atlas of files, line counts, and top symbols."""
+    target = _resolve_path(path)
+    if AXON_ACTIVE and os.path.isdir(target):
+        ax_rels = ax_walk_files(target, ext="", include_hidden=False, limit=100000)
+        if ax_rels is not None:
+            ax_rels.sort()
+            all_files = [(os.path.join(target, r.replace("/", os.sep)), r) for r in ax_rels]
+        else:
+            all_files = list(_walk_files(root=target, ignore=DEFAULT_IGNORES, include_hidden=False))
+    else:
+        all_files = list(_walk_files(root=target, ignore=DEFAULT_IGNORES, include_hidden=False))
+
+    glob_rx = _glob_to_regex(glob_filter) if glob_filter else None
+    code_files = [
+        (ap, rp) for ap, rp in all_files
+        if os.path.splitext(ap)[1].lower() in _CODE_EXTS and (glob_rx is None or glob_rx.match(rp))
+    ]
+    total_code = len(code_files)
+    chosen = code_files[:limit_files]
+
+    out = []
+    last_dir = None
+    for ap, rp in chosen:
+        d = (rp.rsplit("/", 1)[0] + "/") if "/" in rp else "./"
+        bn = rp.rsplit("/", 1)[-1]
+        if d != last_dir:
+            out.append(d)
+            last_dir = d
+        try:
+            with open(ap, "r", encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
+        except OSError:
+            out.append(f"  {bn} (0L)")
+            continue
+        lcnt = txt.count("\n") + (1 if txt and not txt.endswith("\n") else 0)
+        syms = [m.group("name") for m in _SYM_RX.finditer(txt)]
+        if syms:
+            head_s = ", ".join(syms[:max_syms])
+            extra = f" (+{len(syms) - max_syms})" if len(syms) > max_syms else ""
+            out.append(f"  {bn} ({lcnt}L): {head_s}{extra}")
+        else:
+            out.append(f"  {bn} ({lcnt}L)")
+    if total_code > len(chosen):
+        out.append(f"... (+{total_code - len(chosen)} more code files)")
+    return "\n".join(out)
+
+
+def _eval_pick_path(cur, segs, pos=0):
+    if pos >= len(segs):
+        return cur
+    seg = segs[pos]
+    if not seg:
+        return _eval_pick_path(cur, segs, pos + 1)
+    if seg.endswith("[]"):
+        key = seg[:-2]
+        arr = cur.get(key) if (key and isinstance(cur, dict)) else (cur if not key else None)
+        if not isinstance(arr, list):
+            return []
+        return [_eval_pick_path(item, segs, pos + 1) for item in arr]
+    if "[" in seg and seg.endswith("]"):
+        lb = seg.index("[")
+        key = seg[:lb]
+        try:
+            idx = int(seg[lb + 1 : -1])
+        except ValueError:
+            return None
+        arr = cur.get(key) if (key and isinstance(cur, dict)) else (cur if not key else None)
+        if not isinstance(arr, list) or idx < 0 or idx >= len(arr):
+            return None
+        return _eval_pick_path(arr[idx], segs, pos + 1)
+    if isinstance(cur, list):
+        try:
+            idx = int(seg)
+            return _eval_pick_path(cur[idx], segs, pos + 1) if 0 <= idx < len(cur) else None
+        except ValueError:
+            return None
+    if isinstance(cur, dict):
+        return _eval_pick_path(cur.get(seg), segs, pos + 1) if seg in cur else None
+    return None
+
+
+def pick(data, *paths):
+    """Project dot/array paths (e.g. pick(obj, 'total', 'items[].name')) from dicts, lists, or JSON strings."""
+    obj = json.loads(data) if isinstance(data, str) else data
+    flat_paths = []
+    for p in paths:
+        if isinstance(p, str):
+            flat_paths.extend(x.strip() for x in p.split(",") if x.strip())
+    if not flat_paths:
+        return obj
+    if len(flat_paths) == 1:
+        return _eval_pick_path(obj, flat_paths[0].split("."))
+    return {p: _eval_pick_path(obj, p.split(".")) for p in flat_paths}
+
+
+def compact(obj, max_items=20, max_str=200, max_depth=4):
+    """Return a token-dense truncated summary string of any large nested dict, list, or JSON string."""
+    if isinstance(obj, str):
+        s = obj.strip()
+        if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                pass
+
+    def _shrink(val, depth):
+        if isinstance(val, str):
+            return val if len(val) <= max_str else val[:max_str] + f"...[+{len(val) - max_str}]"
+        if isinstance(val, (int, float, bool)) or val is None:
+            return val
+        if depth >= max_depth:
+            if isinstance(val, dict):
+                return f"<dict:{len(val)} keys>"
+            if isinstance(val, list):
+                return f"<list:{len(val)} items>"
+            return repr(val)[:max_str]
+        if isinstance(val, list):
+            head = [_shrink(x, depth + 1) for x in val[:max_items]]
+            if len(val) > max_items:
+                head.append(f"...+{len(val) - max_items}")
+            return head
+        if isinstance(val, dict):
+            items = list(val.items())
+            out_d = {str(k): _shrink(v, depth + 1) for k, v in items[:max_items]}
+            if len(items) > max_items:
+                out_d["__more__"] = f"+{len(items) - max_items} keys"
+            return out_d
+        return repr(val)[:max_str]
+
+    return json.dumps(_shrink(obj, 0), ensure_ascii=False, separators=(",", ":"))
+
+
+class SnippetStore:
+    """Durable reusable Code Mode workflows (Cloudflare Snippets pattern for local agents)."""
+
+    def _path(self):
+        return os.environ.get("CODE_MODE_SNIPPETS_PATH") or os.path.join(os.path.expanduser("~"), ".code_mode_snippets.json")
+
+    def _load(self):
+        p = self._path()
+        if not os.path.isfile(p):
+            return {}
+        try:
+            with open(p, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_all(self, data):
+        p = self._path()
+        parent = os.path.dirname(p)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+
+    def save(self, name, code, desc=""):
+        """Save or update a reusable Python snippet by name."""
+        data = self._load()
+        data[str(name)] = {"code": str(code), "desc": str(desc)}
+        self._save_all(data)
+        return {"saved": str(name), "bytes": len(str(code))}
+
+    def list(self):
+        """List all saved snippet names and descriptions."""
+        data = self._load()
+        return [{"name": k, "desc": v.get("desc", ""), "bytes": len(v.get("code", ""))} for k, v in sorted(data.items())]
+
+    def delete(self, name):
+        """Delete a saved snippet by name."""
+        data = self._load()
+        existed = data.pop(str(name), None) is not None
+        if existed:
+            self._save_all(data)
+        return {"deleted": existed, "name": str(name)}
+
+    def run(self, name, **params):
+        """Execute a saved snippet in the current Code Mode environment with optional kwargs in `params`."""
+        data = self._load()
+        entry = data.get(str(name))
+        if not entry:
+            raise KeyError(f"Unknown snippet '{name}'. Saved: {sorted(data)}")
+        import inspect
+        caller_globals = inspect.currentframe().f_back.f_globals
+        ns = dict(caller_globals)
+        ns["params"] = params
+        ns.update(params)
+        exec(compile(entry["code"], f"<snippet:{name}>", "exec"), ns)
+        return ns.get("result")
+
+
+snippets = SnippetStore()
 
 
 def which(cmd):
@@ -1654,6 +2037,11 @@ def build_toolkit(extra=None):
         "ls": ls,
         "tree": tree,
         "find_symbols": find_symbols,
+        "read_symbol": read_symbol,
+        "repo_map": repo_map,
+        "pick": pick,
+        "compact": compact,
+        "snippets": snippets,
         "sh": sh,
         "sh_many": sh_many,
         "which": which,

@@ -133,6 +133,10 @@ class McpClient:
     def search(self, query="", server=None, limit=20):
         return self._request("search", {"query": query, "server": server, "limit": limit}) if self._port else []
 
+    def stubs(self, server="", limit=120):
+        """Return compact Cloudflare-style typed signatures for a server (or all servers) in ~10x fewer tokens."""
+        return self._request("stubs", {"server": server or "", "limit": limit}) if self._port else "(no upstream tools)"
+
     def describe(self, target, tool=None):
         return self._request("describe", {"target": target, "tool": tool})
 
@@ -174,6 +178,26 @@ class McpClient:
         if len(servers) == 1 and self._port:
             return self._request("batch", {"calls": norm_calls})
 
+        # Multi-server batch: group by server -> concurrent cross-server + pipelined per-server!
+        if self._port:
+            by_srv = {}
+            for idx, c in enumerate(norm_calls):
+                by_srv.setdefault(c["server"], []).append((idx, c))
+            out = [None] * len(norm_calls)
+
+            def _run_group(group):
+                if len(group) == 1:
+                    i0, c0 = group[0]
+                    return [(i0, self.call(c0["server"], c0["tool"], c0["arguments"]))]
+                res_list = self._request("batch", {"calls": [c for _, c in group]})
+                return [(group[k][0], res_list[k]) for k in range(len(group))]
+
+            pool = _get_pool()
+            for pairs in pool.map(_run_group, list(by_srv.values())):
+                for i0, val in pairs:
+                    out[i0] = val
+            return out
+
         def _invoke(c):
             return self.call(c["server"], c["tool"], c["arguments"])
 
@@ -181,7 +205,7 @@ class McpClient:
         return list(pool.map(_invoke, norm_calls))
 
     def __dir__(self):
-        base = ["servers", "reload", "search", "describe", "call", "parallel"]
+        base = ["servers", "reload", "search", "stubs", "describe", "call", "parallel"]
         return sorted(set(base + [s["attr"] for s in self.servers()]))
 
     def __getitem__(self, server_name):

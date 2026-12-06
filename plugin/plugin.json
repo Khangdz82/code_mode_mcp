@@ -1,5 +1,5 @@
 {
   "name": "code-mode",
-  "version": "3.1.0",
-  "description": "Code Mode for Antigravity: 0-Python pure Axon AVX2 ax_exec, lazy-warm 42-tool Python REPL, and Cloudflare-style MCP orchestration."
+  "version": "3.2.0",
+  "description": "Code Mode for Antigravity: 0-Python 4-core AVX2 ax_exec (31 ops, 500K max_output + OutStore), lazy-warm 47-tool Python REPL, and pipelined MCP orchestration."
 }
