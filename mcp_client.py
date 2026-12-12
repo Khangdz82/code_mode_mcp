@@ -2,7 +2,6 @@
 # -*- coding: utf-8 -*-
 """Minimal worker-side proxy talking to native Vyn McpHub over keep-alive loopback TCP."""
 import json
-import socket
 import threading
 
 _POOL = None
@@ -84,6 +83,7 @@ class McpClient:
         conn = getattr(self._local, "conn", None)
         if conn is not None:
             return conn
+        import socket
         sock = socket.create_connection(("127.0.0.1", self._port), timeout=180)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         rfile = sock.makefile("rb")

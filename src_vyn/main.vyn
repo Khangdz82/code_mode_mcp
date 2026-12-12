@@ -125,7 +125,8 @@ fn _cm_text_result_metered(
 ) -> (str, i64, str) {
     mut capped := text
     mut spill_id := ""
-    if max_chars > 0 and jx_utf8_len(text) > max_chars {
+    // O(1) UTF-8 invariant fast-path: utf8_codepoints(s) <= byte_len(s), so skip full scan when byte_len <= max_chars!
+    if max_chars > 0 and str_len(text) > max_chars and jx_utf8_len(text) > max_chars {
         if str_len(sess_dir) == 0 {
             sess_dir = _cm_ensure_sess_dir(api, self_exe, base_dir, sess_dir)
             ostore.dir = sess_dir
@@ -154,7 +155,7 @@ fn _cm_text_result_metered(
             final_body = f"{body_trim}\n[cm #{req_no} | {ms_s} | +{tok_out} tok (sess {tok_sess})]"
         }
     }
-    mut db := db_new(str_len(final_body) * 2 + 128)
+    mut db := db_new(str_len(final_body) + (str_len(final_body) >> 3) + 128)
     db_push_str(mut db, "{\"content\":[{\"type\":\"text\",\"text\":\"")
     jx_push_escaped(mut db, final_body)
     db_push_str(mut db, "\"}],\"isError\":")

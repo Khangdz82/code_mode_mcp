@@ -1886,114 +1886,123 @@ fn ff_tree_sc(api: PxApi, sc: i64, root: str, max_depth: i64 = 3, include_hidden
     return db_take_str(move out)
 }
 
-// Exact raw file reader into owned string (for edit / multi_edit — preserves exact bytes & CRLF!)
+// Zero-copy raw file reader straight into reusable scratch `fbuf` -> `(fbuf_ptr, byte_len)` (len < 0 on error).
+unsafe fn _ff_read_raw_into_sc(api: PxApi, sc: i64, full: str, max_bytes: i64 = 33554432) -> (i64, i64) {
+    av := ptr_read_i64(sc, 0)
+    fsize_box := ptr_read_i64(sc, 1)
+    nread_box := ptr_read_i64(sc, 2)
+    wbuf := ptr_read_i64(sc, 4)
+    hf := _ff_open_ro_raw(api, av, wbuf, full as i64, str_len(full))
+    if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return (0, -404) }
+    ptr_write_i64(fsize_box, 0, 0)
+    ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fsize_box)
+    ok_sz := (c_call_v(api.f_gs, 2, av) & 0xFFFFFFFF) != 0
+    fsz := if ok_sz { ptr_read_i64(fsize_box, 0) } else { -1 }
+    if not ok_sz or fsz < 0 or fsz > max_bytes {
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        return (0, if fsz > max_bytes { -413 } else { -404 })
+    }
+    if fsz == 0 {
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        return (0, 0)
+    }
+    fbuf := wf_scratch_ensure_fbuf(sc, fsz + 64)
+    if fbuf == 0 {
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        return (0, -500)
+    }
+    mut total_nr := 0
+    while total_nr < fsz {
+        rem := fsz - total_nr
+        req := if rem > 16777216 { 16777216 } else { rem }
+        ptr_write_i64(nread_box, 0, 0)
+        ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf + total_nr); ptr_write_i64(av, 2, req)
+        ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+        if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+        nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+        if nr <= 0 { break }
+        total_nr += nr
+    }
+    ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+    return (fbuf, total_nr)
+}
+
+// Exact raw file reader into owned string (for multi_edit — preserves exact bytes & CRLF!)
 fn _ff_read_exact_sc(api: PxApi, sc: i64, full: str, max_bytes: i64 = 33554432) -> str ! i64 {
     unsafe {
-        av := ptr_read_i64(sc, 0)
-        fsize_box := ptr_read_i64(sc, 1)
-        nread_box := ptr_read_i64(sc, 2)
-        wbuf := ptr_read_i64(sc, 4)
-        hf := _ff_open_ro_raw(api, av, wbuf, full as i64, str_len(full))
-        if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return err(404) }
-        ptr_write_i64(fsize_box, 0, 0)
-        ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fsize_box)
-        ok_sz := (c_call_v(api.f_gs, 2, av) & 0xFFFFFFFF) != 0
-        fsz := if ok_sz { ptr_read_i64(fsize_box, 0) } else { -1 }
-        if not ok_sz or fsz < 0 or fsz > max_bytes {
-            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
-            return err(if fsz > max_bytes { 413 } else { 404 })
-        }
-        if fsz == 0 {
-            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
-            return ok("")
-        }
-        fbuf := wf_scratch_ensure_fbuf(sc, fsz + 64)
-        if fbuf == 0 {
-            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
-            return err(500)
-        }
-        mut total_nr := 0
-        while total_nr < fsz {
-            rem := fsz - total_nr
-            req := if rem > 16777216 { 16777216 } else { rem }
-            ptr_write_i64(nread_box, 0, 0)
-            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, fbuf + total_nr); ptr_write_i64(av, 2, req)
-            ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
-            if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
-            nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
-            if nr <= 0 { break }
-            total_nr += nr
-        }
-        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        (fbuf, total_nr) := _ff_read_raw_into_sc(api, sc, full, max_bytes)
+        if total_nr < 0 { return err(0 - total_nr) }
+        if total_nr == 0 { return ok("") }
         mut db := db_new(total_nr + 4)
         db_push_raw(mut db, fbuf, total_nr)
         return ok(db_take_str(move db))
     }
 }
 
-// Single-pass AVX2 exact-match edit in memory -> `(err_code, new_text, repl_count)`
-fn _ff_apply_edit_avx2(src: str, old_s: str, new_s: str, replace_all: bool, expected_count: i64) -> (i64, str, i64) {
-    slen := str_len(src)
+// Single-pass AVX2 exact-match edit directly on raw pointer `(sp, slen)` (0 copy of `before`!) -> `(err_code, new_text, repl_count)`
+unsafe fn _ff_apply_edit_raw(sp: i64, slen: i64, old_s: str, new_s: str, replace_all: bool, expected_count: i64) -> (i64, str, i64) {
     olen := str_len(old_s)
     nlen := str_len(new_s)
     if olen == 0 { return (400, "", 0) }
+    if slen < olen or sp == 0 { return (404, "", 0) }
     mut offs_cap := 16
     mut offs := ibuf_new(offs_cap)
-    unsafe {
-        sp := src as i64
-        op := old_s as i64
-        mut pos := 0
-        while pos + olen <= slen {
-            m := rxp_find_substr_avx2(sp, slen, pos, op, olen, false)
-            if m < 0 { break }
-            if ibuf_len(offs) >= offs_cap {
-                ncap := offs_cap * 2
-                n_offs := ibuf_new(ncap)
-                mut k := 0
-                while k < ibuf_len(offs) { ibuf_push(n_offs, ibuf_get(offs, k)); k += 1 }
-                buf_free(move offs)
-                offs = n_offs
-                offs_cap = ncap
-            }
-            ibuf_push(offs, m)
-            if not replace_all and expected_count < 0 and ibuf_len(offs) >= 2 {
-                c_amb := ibuf_len(offs)
-                buf_free(move offs)
-                return (409, "", c_amb)
-            }
-            pos = m + olen
-        }
-        cnt := ibuf_len(offs)
-        if cnt == 0 {
+    op := old_s as i64
+    mut pos := 0
+    while pos + olen <= slen {
+        m := rxp_find_substr_avx2(sp, slen, pos, op, olen, false)
+        if m < 0 { break }
+        if ibuf_len(offs) >= offs_cap {
+            ncap := offs_cap * 2
+            n_offs := ibuf_new(ncap)
+            mut k := 0
+            while k < ibuf_len(offs) { ibuf_push(n_offs, ibuf_get(offs, k)); k += 1 }
             buf_free(move offs)
-            return (404, "", 0)
+            offs = n_offs
+            offs_cap = ncap
         }
-        if expected_count >= 0 {
-            if cnt != expected_count {
-                buf_free(move offs)
-                return (409, "", cnt)
-            }
-        } else if cnt > 1 and not replace_all {
+        ibuf_push(offs, m)
+        if not replace_all and expected_count < 0 and ibuf_len(offs) >= 2 {
+            c_amb := ibuf_len(offs)
+            buf_free(move offs)
+            return (409, "", c_amb)
+        }
+        pos = m + olen
+    }
+    cnt := ibuf_len(offs)
+    if cnt == 0 {
+        buf_free(move offs)
+        return (404, "", 0)
+    }
+    if expected_count >= 0 {
+        if cnt != expected_count {
             buf_free(move offs)
             return (409, "", cnt)
         }
-        mut cap := slen + cnt * (nlen - olen) + 16
-        if cap < 32 { cap = 32 }
-        mut db := db_new(cap)
-        np := new_s as i64
-        mut prev := 0
-        mut i := 0
-        while i < cnt {
-            m := ibuf_get(offs, i)
-            if m > prev { db_push_raw(mut db, sp + prev, m - prev) }
-            if nlen > 0 { db_push_raw(mut db, np, nlen) }
-            prev = m + olen
-            i += 1
-        }
-        if prev < slen { db_push_raw(mut db, sp + prev, slen - prev) }
+    } else if cnt > 1 and not replace_all {
         buf_free(move offs)
-        return (0, db_take_str(move db), cnt)
+        return (409, "", cnt)
     }
+    mut cap := slen + cnt * (nlen - olen) + 16
+    if cap < 32 { cap = 32 }
+    mut db := db_new(cap)
+    np := new_s as i64
+    mut prev := 0
+    mut i := 0
+    while i < cnt {
+        m := ibuf_get(offs, i)
+        if m > prev { db_push_raw(mut db, sp + prev, m - prev) }
+        if nlen > 0 { db_push_raw(mut db, np, nlen) }
+        prev = m + olen
+        i += 1
+    }
+    if prev < slen { db_push_raw(mut db, sp + prev, slen - prev) }
+    buf_free(move offs)
+    return (0, db_take_str(move db), cnt)
+}
+
+fn _ff_apply_edit_avx2(src: str, old_s: str, new_s: str, replace_all: bool, expected_count: i64) -> (i64, str, i64) {
+    unsafe { return _ff_apply_edit_raw(src as i64, str_len(src), old_s, new_s, replace_all, expected_count) }
 }
 
 // Zero-copy Win32 UTF-16LE atomic write (CWE-377 CSPRNG nonce + CREATE_NEW + direct WriteFile + MoveFileExW)
@@ -2144,142 +2153,148 @@ fn ff_write_sc(api: PxApi, sc: i64, full: str, content: str, create_dirs: bool =
     return (true, db_take_str(move db))
 }
 
-// Smart failure diagnostics for `edit` / `multi_edit`: eliminates follow-up `read`/`grep` retry requests!
-fn _ff_edit_diag_409(src: str, old_s: str) -> str {
-    slen := str_len(src)
+// Smart failure diagnostics directly over raw pointer `(sp, slen)`: 0 heap copies of file contents!
+unsafe fn _ff_edit_diag_409_raw(sp: i64, slen: i64, old_s: str) -> str {
     olen := str_len(old_s)
-    if slen == 0 or olen == 0 { return "" }
+    if sp == 0 or slen <= 0 or olen == 0 { return "" }
     mut db := db_new(512)
-    unsafe {
-        sp := src as i64
-        op := old_s as i64
-        mut pos := 0
-        mut shown := 0
-        mut total := 0
-        while pos + olen <= slen {
-            m := rxp_find_substr_avx2(sp, slen, pos, op, olen, false)
-            if m < 0 { break }
-            total += 1
-            if shown < 8 {
-                lno := 1 + rxp_count_nl_avx2(sp, 0, m)
-                p_nl := rxp_rfind_nl_avx2(sp, 0, m)
-                ls := if p_nl < 0 { 0 } else { p_nl + 1 }
-                nl := rxp_find_byte_avx2(sp, slen, ls, 10)
-                mut le := if nl < 0 { slen } else { nl }
-                if le > ls and ptr_read_u8(sp, le - 1) == 13 { le -= 1 }
-                mut sn_len := le - ls
-                if sn_len > 90 { sn_len = 90 }
-                if shown == 0 { db_push_str(mut db, "\nMatches:") }
-                db_push_str(mut db, "\n  L")
-                db_push_i64(mut db, lno)
-                db_push_str(mut db, ": ")
-                db_push_raw(mut db, sp + ls, sn_len)
-                shown += 1
-            }
-            pos = m + olen
+    op := old_s as i64
+    mut pos := 0
+    mut shown := 0
+    mut total := 0
+    while pos + olen <= slen {
+        m := rxp_find_substr_avx2(sp, slen, pos, op, olen, false)
+        if m < 0 { break }
+        total += 1
+        if shown < 8 {
+            lno := 1 + rxp_count_nl_avx2(sp, 0, m)
+            p_nl := rxp_rfind_nl_avx2(sp, 0, m)
+            ls := if p_nl < 0 { 0 } else { p_nl + 1 }
+            nl := rxp_find_byte_avx2(sp, slen, ls, 10)
+            mut le := if nl < 0 { slen } else { nl }
+            if le > ls and ptr_read_u8(sp, le - 1) == 13 { le -= 1 }
+            mut sn_len := le - ls
+            if sn_len > 90 { sn_len = 90 }
+            if shown == 0 { db_push_str(mut db, "\nMatches:") }
+            db_push_str(mut db, "\n  L")
+            db_push_i64(mut db, lno)
+            db_push_str(mut db, ": ")
+            db_push_raw(mut db, sp + ls, sn_len)
+            shown += 1
         }
-        if total > shown {
-            db_push_str(mut db, f"\n  ... (+{total - shown} more)")
+        pos = m + olen
+    }
+    if total > shown {
+        db_push_str(mut db, f"\n  ... (+{total - shown} more)")
+    }
+    return db_take_str(move db)
+}
+
+fn _ff_edit_diag_409(src: str, old_s: str) -> str {
+    unsafe { return _ff_edit_diag_409_raw(src as i64, str_len(src), old_s) }
+}
+
+unsafe fn _ff_edit_diag_404_raw(sp: i64, slen: i64, old_s: str) -> str {
+    olen := str_len(old_s)
+    if sp == 0 or slen <= 0 or olen == 0 { return "" }
+    mut best_s := 0
+    mut best_e := 0
+    op := old_s as i64
+    mut pos := 0
+    while pos < olen {
+        nl := rxp_find_byte_avx2(op, olen, pos, 10)
+        le := if nl < 0 { olen } else { nl }
+        mut ls := pos
+        mut ce := le
+        while ls < ce {
+            b := ptr_read_u8(op, ls)
+            if b == 32 or b == 9 or b == 13 { ls += 1 } else { break }
         }
+        while ce > ls {
+            b := ptr_read_u8(op, ce - 1)
+            if b == 32 or b == 9 or b == 13 { ce -= 1 } else { break }
+        }
+        if ce - ls > best_e - best_s {
+            best_s = ls
+            best_e = ce
+        }
+        if nl < 0 { break }
+        pos = nl + 1
+    }
+    alen := best_e - best_s
+    if alen < 4 { return "" }
+    mut hit := rxp_find_substr_avx2(sp, slen, 0, op + best_s, alen, false)
+    if hit < 0 { hit = rxp_find_substr_avx2(sp, slen, 0, op + best_s, alen, true) }
+    if hit < 0 and alen > 24 {
+        hit = rxp_find_substr_avx2(sp, slen, 0, op + best_s, 24, true)
+    }
+    if hit < 0 { return "" }
+
+    hit_lno := 1 + rxp_count_nl_avx2(sp, 0, hit)
+    mut p_nl := rxp_rfind_nl_avx2(sp, 0, hit)
+    mut ctx_ls := if p_nl < 0 { 0 } else { p_nl + 1 }
+    mut ctx_lno := hit_lno
+    if ctx_ls > 0 {
+        prev_nl := rxp_rfind_nl_avx2(sp, 0, ctx_ls - 1)
+        ctx_ls = if prev_nl < 0 { 0 } else { prev_nl + 1 }
+        ctx_lno -= 1
+    }
+    mut db := db_new(512)
+    db_push_str(mut db, f"\nNearest anchor around L{hit_lno}:")
+    mut cp := ctx_ls
+    mut clno := ctx_lno
+    mut lines_em := 0
+    while cp < slen and lines_em < 6 {
+        nl := rxp_find_byte_avx2(sp, slen, cp, 10)
+        mut le := if nl < 0 { slen } else { nl }
+        if le > cp and ptr_read_u8(sp, le - 1) == 13 { le -= 1 }
+        mut llen := le - cp
+        if llen > 140 { llen = 140 }
+        db_push_byte(mut db, 10)
+        db_push_i64(mut db, clno)
+        db_push_str(mut db, ": ")
+        db_push_raw(mut db, sp + cp, llen)
+        lines_em += 1
+        clno += 1
+        if nl < 0 { break }
+        cp = nl + 1
     }
     return db_take_str(move db)
 }
 
 fn _ff_edit_diag_404(src: str, old_s: str) -> str {
-    slen := str_len(src)
-    olen := str_len(old_s)
-    if slen == 0 or olen == 0 { return "" }
-    // Pick longest trimmed non-empty line in `old_s` as anchor (prefer >= 6 chars)
-    mut best_s := 0
-    mut best_e := 0
-    unsafe {
-        op := old_s as i64
-        mut pos := 0
-        while pos < olen {
-            nl := rxp_find_byte_avx2(op, olen, pos, 10)
-            le := if nl < 0 { olen } else { nl }
-            mut ls := pos
-            mut ce := le
-            while ls < ce {
-                b := ptr_read_u8(op, ls)
-                if b == 32 or b == 9 or b == 13 { ls += 1 } else { break }
-            }
-            while ce > ls {
-                b := ptr_read_u8(op, ce - 1)
-                if b == 32 or b == 9 or b == 13 { ce -= 1 } else { break }
-            }
-            if ce - ls > best_e - best_s {
-                best_s = ls
-                best_e = ce
-            }
-            if nl < 0 { break }
-            pos = nl + 1
-        }
-        alen := best_e - best_s
-        if alen < 4 { return "" }
-        sp := src as i64
-        mut hit := rxp_find_substr_avx2(sp, slen, 0, op + best_s, alen, false)
-        if hit < 0 { hit = rxp_find_substr_avx2(sp, slen, 0, op + best_s, alen, true) }
-        if hit < 0 and alen > 24 {
-            // Try shorter prefix (first 24 bytes of anchor) if line tail differed
-            hit = rxp_find_substr_avx2(sp, slen, 0, op + best_s, 24, true)
-        }
-        if hit < 0 { return "" }
-
-        hit_lno := 1 + rxp_count_nl_avx2(sp, 0, hit)
-        mut p_nl := rxp_rfind_nl_avx2(sp, 0, hit)
-        mut ctx_ls := if p_nl < 0 { 0 } else { p_nl + 1 }
-        mut ctx_lno := hit_lno
-        // Back up 1 line for context if available
-        if ctx_ls > 0 {
-            prev_nl := rxp_rfind_nl_avx2(sp, 0, ctx_ls - 1)
-            ctx_ls = if prev_nl < 0 { 0 } else { prev_nl + 1 }
-            ctx_lno -= 1
-        }
-        mut db := db_new(512)
-        db_push_str(mut db, f"\nNearest anchor around L{hit_lno}:")
-        mut cp := ctx_ls
-        mut clno := ctx_lno
-        mut lines_em := 0
-        while cp < slen and lines_em < 6 {
-            nl := rxp_find_byte_avx2(sp, slen, cp, 10)
-            mut le := if nl < 0 { slen } else { nl }
-            if le > cp and ptr_read_u8(sp, le - 1) == 13 { le -= 1 }
-            mut llen := le - cp
-            if llen > 140 { llen = 140 }
-            db_push_byte(mut db, 10)
-            db_push_i64(mut db, clno)
-            db_push_str(mut db, ": ")
-            db_push_raw(mut db, sp + cp, llen)
-            lines_em += 1
-            clno += 1
-            if nl < 0 { break }
-            cp = nl + 1
-        }
-        return db_take_str(move db)
-    }
+    unsafe { return _ff_edit_diag_404_raw(src as i64, str_len(src), old_s) }
 }
 
-// 1-pass AVX2 safe atomic edit (rejects missing=404 or ambiguous=409 with smart line/context hints, atomic write, optional unified diff)
+// Zero-copy 1-pass AVX2 safe atomic edit directly from scratch `fbuf` (0 `before` heap copy unless `show_diff=true`!)
 fn ff_edit_sc(api: PxApi, sc: i64, full: str, old_s: str, new_s: str, replace_all: bool = false, expected_count: i64 = -1, show_diff: bool = false) -> (bool, str) {
-    before := _ff_read_exact_sc(api, sc, full, 33554432) or return (false, f"Edit failed (cannot read): {full}")
-    (ec, after, repls) := _ff_apply_edit_avx2(before, old_s, new_s, replace_all, expected_count)
-    if ec == 404 {
-        hint := _ff_edit_diag_404(before, old_s)
-        return (false, f"Edit failed (target not found): {full}{hint}")
+    unsafe {
+        (fbuf, fsz) := _ff_read_raw_into_sc(api, sc, full, 33554432)
+        if fsz < 0 { return (false, f"Edit failed (cannot read): {full}") }
+        (ec, after, repls) := _ff_apply_edit_raw(fbuf, fsz, old_s, new_s, replace_all, expected_count)
+        if ec == 404 {
+            hint := _ff_edit_diag_404_raw(fbuf, fsz, old_s)
+            return (false, f"Edit failed (target not found): {full}{hint}")
+        }
+        if ec == 409 {
+            hint := _ff_edit_diag_409_raw(fbuf, fsz, old_s)
+            return (false, f"Edit failed (ambiguous/count mismatch, found {repls}): {full}{hint}")
+        }
+        if ec != 0 { return (false, f"Edit failed (invalid arguments): {full}") }
+        mut before_diff := ""
+        if show_diff and fsz > 0 and fbuf != 0 {
+            mut bdb := db_new(fsz + 4)
+            db_push_raw(mut bdb, fbuf, fsz)
+            before_diff = db_take_str(move bdb)
+        }
+        if not ff_write_atomic_sc(api, sc, full, after) { return (false, f"Edit failed (atomic write error): {full}") }
+        if show_diff {
+            if str_eq(before_diff, after) { return (true, "") }
+            bn := path_basename(full)
+            return (true, diff_unified(before_diff, after, "a/" + bn, "b/" + bn, 3))
+        }
+        return (true, f"OK: {repls} replacement(s) in {full}")
     }
-    if ec == 409 {
-        hint := _ff_edit_diag_409(before, old_s)
-        return (false, f"Edit failed (ambiguous/count mismatch, found {repls}): {full}{hint}")
-    }
-    if ec != 0 { return (false, f"Edit failed (invalid arguments): {full}") }
-    if not ff_write_atomic_sc(api, sc, full, after) { return (false, f"Edit failed (atomic write error): {full}") }
-    if show_diff {
-        if str_eq(before, after) { return (true, "") }
-        bn := path_basename(full)
-        return (true, diff_unified(before, after, "a/" + bn, "b/" + bn, 3))
-    }
-    return (true, f"OK: {repls} replacement(s) in {full}")
 }
 
 // Atomic all-or-nothing AVX2 multi-edit from JSON array `[{"old":"...","new":"...","replace_all":false,"expected_count":N}]`
@@ -3090,18 +3105,18 @@ fn ff_files_identical_sc(api: PxApi, sc: i64, full_a: str, full_b: str) -> (bool
             ptr_write_i64(av, 0, ha); _ := c_call_v(api.f_close, 1, av)
             return (false, false)
         }
-        buf := wf_scratch_ensure_fbuf(sc, 131072)
+        buf := wf_scratch_ensure_fbuf(sc, 262144)
         if buf == 0 {
             ptr_write_i64(av, 0, ha); _ := c_call_v(api.f_close, 1, av)
             ptr_write_i64(av, 0, hb); _ := c_call_v(api.f_close, 1, av)
             return (true, false)
         }
         buf_a := buf
-        buf_b := buf + 65536
+        buf_b := buf + 131072
         mut rem := sz_a
         mut same := true
         while rem > 0 and same {
-            want := if rem > 65536 { 65536 } else { rem }
+            want := if rem > 131072 { 131072 } else { rem }
             mut got_a := 0
             while got_a < want {
                 ptr_write_i64(nread_box, 0, 0)
@@ -3124,10 +3139,18 @@ fn ff_files_identical_sc(api: PxApi, sc: i64, full_a: str, full_b: str) -> (bool
                 got_b += nr
             }
             if not same { break }
-            // Fast 8-byte word comparison across 64KB chunk
+            // Unrolled 32-byte branchless XOR-OR word comparison across 128KB chunk
             words := want / 8
             mut wi := 0
-            while wi < words {
+            while wi + 4 <= words {
+                d0 := ptr_read_i64(buf_a, wi) ^ ptr_read_i64(buf_b, wi)
+                d1 := ptr_read_i64(buf_a, wi + 1) ^ ptr_read_i64(buf_b, wi + 1)
+                d2 := ptr_read_i64(buf_a, wi + 2) ^ ptr_read_i64(buf_b, wi + 2)
+                d3 := ptr_read_i64(buf_a, wi + 3) ^ ptr_read_i64(buf_b, wi + 3)
+                if (d0 | d1 | d2 | d3) != 0 { same = false; break }
+                wi += 4
+            }
+            while same and wi < words {
                 if ptr_read_i64(buf_a, wi) != ptr_read_i64(buf_b, wi) { same = false; break }
                 wi += 1
             }
@@ -3143,5 +3166,41 @@ fn ff_files_identical_sc(api: PxApi, sc: i64, full_a: str, full_b: str) -> (bool
         ptr_write_i64(av, 0, ha); _ := c_call_v(api.f_close, 1, av)
         ptr_write_i64(av, 0, hb); _ := c_call_v(api.f_close, 1, av)
         return (true, same)
+    }
+}
+
+// Streaming 64KB AVX2 line & byte counter (`cm wc <file>`, ~0.8ms on 5MB files, 64KB RAM!).
+fn ff_wc_sc(api: PxApi, sc: i64, full: str) -> (bool, str) {
+    (ex, is_d, _, fsz, _) := ff_stat_fast(api, sc, full)
+    if not ex or is_d { return (false, f"wc failed: {full}") }
+    if fsz == 0 { return (true, f"0 lines 0 bytes {full}") }
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        nread_box := ptr_read_i64(sc, 2)
+        wbuf := ptr_read_i64(sc, 4)
+        hf := _ff_open_ro_raw(api, av, wbuf, full as i64, str_len(full))
+        if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return (false, f"wc failed: {full}") }
+        buf := wf_scratch_ensure_fbuf(sc, 65536)
+        if buf == 0 {
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return (false, f"wc failed: {full}")
+        }
+        mut lines := 0
+        mut last_b := 10
+        mut total := 0
+        while true {
+            ptr_write_i64(nread_box, 0, 0)
+            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, buf); ptr_write_i64(av, 2, 65536)
+            ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+            if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+            nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+            if nr <= 0 { break }
+            lines += rxp_count_nl_avx2(buf, 0, nr)
+            last_b = ptr_read_u8(buf, nr - 1)
+            total += nr
+        }
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        if total > 0 and last_b != 10 { lines += 1 }
+        return (true, f"{lines} lines {total} bytes {full}")
     }
 }

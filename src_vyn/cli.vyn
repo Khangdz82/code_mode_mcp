@@ -416,7 +416,7 @@ fn _cl_cm_parse_i64(s: str, def_v: i64) -> i64 {
 fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
     argc := svec_len(argv)
     if argc < 1 {
-        return (true, "cm (Code Mode v4.0 Vyn AVX2 CLI): grep|glob|trace|sym|map|syms|read|head|tail|stat|ls|tree|diff\n  cm grep [-i] [-F] [-l] [--flat] <pattern> [path]\n  cm glob <pattern> [path]  |  cm ls [path]  |  cm tree [path] [depth]\n  cm trace <symbol> [path]  |  cm sym <file> <sym1> [sym2...]  |  cm map [path] [limit]\n  cm read <file> [ranges_csv]  |  cm head/tail <file> [n]  |  cm stat <path>  |  cm diff <a> <b>")
+        return (true, "cm (Code Mode v4.0 Vyn AVX2 CLI): grep|count|glob|trace|sym|map|syms|read|head|tail|stat|wc|ls|tree|diff|edit\n  cm grep|count [-i] [-F] [-l] [--flat] <pattern> [path]\n  cm glob <pattern> [path]  |  cm ls [path]  |  cm tree [path] [depth]\n  cm trace <symbol> [path]  |  cm sym <file> <sym1> [sym2...]  |  cm map [path] [limit]\n  cm read <file> [ranges_csv]  |  cm head/tail <file> [n]  |  cm wc/stat <path>  |  cm diff <a> <b>  |  cm edit <file> <old> <new>")
     }
     sub := svec_get(argv, 0)
     sc := wf_main_scratch(api)
@@ -541,6 +541,43 @@ fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
         if str_eq(tb, "__CM_ERR__") { return (false, f"Cannot read: {rb}") }
         if str_eq(ta, tb) { return (true, "") }
         return (true, diff_unified(ta, tb, ra, rb, 3))
+    }
+
+    if str_eq(sub, "wc") {
+        if argc < 2 { return (false, "Usage: cm wc <file>") }
+        return ff_wc_sc(api, sc, _cl_cm_resolve(cwd, svec_get(argv, 1)))
+    }
+
+    if str_eq(sub, "count") {
+        mut ic := false
+        mut urx := true
+        mut pat := ""
+        mut tgt := "."
+        mut i := 1
+        while i < argc {
+            a := svec_get(argv, i)
+            if str_eq(a, "-i") { ic = true }
+            else if str_eq(a, "-F") { urx = false }
+            else if str_len(pat) == 0 { pat = "" + a }
+            else { tgt = "" + a }
+            i += 1
+        }
+        if str_len(pat) == 0 { return (false, "Usage: cm count [-i] [-F] <pattern> [path]") }
+        out := ff_grep_sc(api, sc, _cl_cm_resolve(cwd, tgt), pat, "", ic, urx, 0, 50000, false, false, false)
+        if str_len(out) == 0 { return (true, "0 matches") }
+        mut cnt := 0
+        unsafe { cnt = rxp_count_nl_avx2(out as i64, 0, str_len(out)) }
+        if str_byte(out, str_len(out) - 1) != 10 { cnt += 1 }
+        return (true, f"{cnt} matches")
+    }
+
+    if str_eq(sub, "edit") {
+        if argc < 4 { return (false, "Usage: cm edit <file> <old> <new> [--all]") }
+        full := _cl_cm_resolve(cwd, svec_get(argv, 1))
+        old_s := svec_get(argv, 2)
+        new_s := svec_get(argv, 3)
+        ra := argc >= 5 and str_eq(svec_get(argv, 4), "--all")
+        return ff_edit_sc(api, sc, full, old_s, new_s, ra, -1, false)
     }
 
     return (false, f"Unknown cm subcommand '{sub}'. Run `cm` with no args for help.")
