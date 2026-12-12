@@ -1110,8 +1110,8 @@ def _scrub_ansi_cr(text):
     return text
 
 
-def sh(cmd, cwd=None, timeout=60, env=None, check=False, shell=None, raw_ansi=False):
-    """Run a shell command with UTF-8 output, ANSI/progress scrubbing, and safe timeout cleanup."""
+def sh(cmd, cwd=None, timeout=60, env=None, check=False, shell=None, raw_ansi=True):
+    """Run a shell command with UTF-8 raw output (pass raw_ansi=False to scrub ANSI/CR) and safe timeout cleanup."""
     import subprocess
     use_shell = isinstance(cmd, str) if shell is None else bool(shell)
     t0 = time.perf_counter()

@@ -1,47 +1,28 @@
 # Code Mode
 
-**Zero-Python native AVX2 execution (`ax_exec`), a lazy-warmed persistent Python 3.11 REPL (`py_exec` / `py_reset`), and Cloudflare-style progressive MCP orchestration in one lightweight binary.**
+**Freehand × Code Mode (`exec`): 1 unified MCP tool (~160 tokens schema), native Vyn AVX2 engine & `cm` CLI, lazy persistent Python 3.11 REPL, 1M zero-loss disk spillover, and passive resource meter in one 495 KB binary.**
 
-Instead of flooding agent context with dozens of raw MCP tool schemas and paying an LLM round-trip per read, grep, or shell call, Code Mode exposes **3 tools** (`ax_exec`, `py_exec`, `py_reset`, **~368 tokens total** vs Cloudflare's ~1,000-token baseline):
+Combining Microsoft Research's **Freehand** minimalist architecture (*arXiv:2612.02442*: single tool, no harness cage, self-managed memory, resource meter) with Cloudflare-style **Code Mode** & Pure Vyn AVX2 execution, Code Mode exposes **1 tool (`exec`)**:
 
-- **`ax_exec`** runs **32 native ops** (file, multi-range `read`, structural `read_symbol`, `trace_symbol`, `repo_map`, 5-tier AVX2 `grep`, `glob`, smart-hint `edit`, shell with ANSI/CR scrub, HTTP/HTML-to-text, zero-loss `read_out`, and pipelined upstream MCP) **100% natively in Pure Vyn (`-O3 --simd=avx2 --shield`)** — **0.91 ms** cold start, 4-core lock-free parallelism, **0 Python processes**, plus 1-request mega-batching (`for_each`/`$item`, `stop_on_error`, `if_ok`/`if_err`/`if_match`, `"silent": true`, `$var`, `pick`, `filter`).
-- **`py_exec` / `py_reset`** spins up a persistent Python 3.11 session **lazily on first Python call** with **48 zero-import built-in tools** (including `read(ranges=...)`, `read_symbol`, `trace_symbol`, `repo_map`, `pick`, `compact`, durable `snippets`, `sqlite_query`, `read_csv`, and multi-server pipelined `mcp.parallel`).
-
-## Why Two Tiers?
-
-| Dimension | `ax_exec` (Pure Vyn AVX2 + 4-Core Pool) | `py_exec` (Lazy Python REPL + AVX2 DLL) |
-|---|---|---|
-| **Cold / warm latency** | **0.88 ms** cold (0 Python startup) | **134.7 ms** first call (`0.3 ms` warm) |
-| **Runtime overhead** | In-process Win32 + 5-tier AVX2 + lock-free pool | Persistent pipe + keep-alive TCP bridge |
-| **Repo `grep` (`std/` 229 files, `^fn \|^struct `)** | **1.43 ms** (4-core AVX2, deterministic) | `8.21 ms` regex / `5.09 ms` literal AVX2 DLL |
-| **4-op anchored/multi-alt `grep` batch** | **1.35 ms** parallel across 4 files | — |
-| **50 upstream MCP calls** | **2.8 ms** stdio-pipelined in-process | **3.0 ms** via multi-server pipelined `mcp.parallel` |
-| **5 MB log `head` / `tail` (`n=50`)** | **0.87 ms** / **0.88 ms** (backward seek) | **0.35 ms** / **0.43 ms** (AVX2 DLL) |
-| **Max output ceiling** | **`500,000` chars** + zero-loss `OutStore` (`read_out`) | **`500,000` chars** + zero-loss `OutStore` (`read_out`) |
-| **Best for** | File/symbol/map/grep/glob/edit/`sh`/`fetch`/MCP pipelines & `$prev`/`$var` chains | Loops, state across turns, `snippets`, `sqlite_query`, `read_csv`, `web_search`, `hash_file`, `bg` |
+- **`sh`** — Raw, unmodified shell execution with native AVX2 CLI **`cm`** (`cm grep|glob|trace|sym|map|syms|read|head|tail|stat`) auto-mounted on `PATH` and session workspace **`$CM_DIR`**.
+- **`py`** — Persistent Python 3.11 REPL (**0.3 ms** warm) with **48 zero-import tools**, persistent `MEM` dict + `CM_DIR`, and multi-server pipelined `mcp.*`.
+- **`ops`** — Zero-Python 4-core AVX2 native batch (**0.9 ms** cold) with `$prev`/`$var`, `for_each`, `stop_on_error`, `if_ok`/`if_err`/`if_match`, `trace_symbol`, `read` `ranges`, and `read_out`.
+- **`reset: true`** — Resets Python state & background jobs inline without a separate tool.
 
 ## Architecture
 
 ```text
-Any MCP Client (Claude Code / Cursor / Windsurf / Antigravity / Zed / Codex / Cline)
-   │  MCP stdio JSON-RPC 2.0 (ax_exec, py_exec, py_reset · ~331 tokens)
+Any MCP Client (Antigravity / Claude Code / Cursor / Windsurf / Zed / Codex / Cline)
+   │  MCP stdio JSON-RPC 2.0 — 1 unified tool `exec` (~160 tokens schema)
    ▼
-code-mode.exe  [Pure Vyn v1.2.5 · -O3 --simd=avx2 --shield · 492 KB]
-   ├── ax_exec (native_exec.vyn + fast_fs.vyn + fast_rx.vyn + par_pool.vyn)
-   │     ├── 5-tier AVX2 regex engine + 4-core lock-free fork-join pool
-   │     ├── Win32 UTF-16 traversal, grouped grep/symbols, read_symbol, trace_symbol, repo_map
-   │     ├── $prev / $0..$9 / $var pipelines, silent intermediates, for_each, stop_on_error, if_ok/if_err, native pick/filter, ANSI scrub
-   │     ├── Zero-loss 8-slot OutStore ring cache (4 MB/slot, 500K max_output, read_out recovery)
-   │     └── Direct in-process stdio-pipelined McpHub dispatch (0 Python, 0 TCP loopback)
+code-mode.exe  [Pure Vyn v1.2.5 · -O3 --simd=avx2 --shield · ~495 KB]
+   ├── `sh`   ──► Raw shell + `cm` native AVX2 CLI on PATH (`--cm grep|trace|sym|map|read|...`)
+   ├── `py`   ──► Lazy Win32 pipe → worker.py (48 tools + MEM + CM_DIR + core_vyn/code_mode_core.dll)
+   ├── `ops`  ──► Direct 4-core AVX2 native executor (0 Python, 0.9ms cold, 32 ops)
    │
-   ├── Win32 Pipe + 1ms Timer Loop (lazy-spawned on first py_exec)
-   │     └── worker.py (persistent session state + 48 built-in globals, 0 `[value] None` noise)
-   │           ├── toolkit.py ──► core_vyn/code_mode_core.dll (AVX2 streaming & backward-seek)
-   │           └── mcp_client.py (keep-alive loopback TCP + per-server pipelined mcp.parallel)
-   │
-   └── Native McpHub + Fingerprint Schema Cache + JSON Minifier + Typed Stubs
-         ├── Stdio Upstreams (persistent pipes, 32-call out-of-order pipelined waves)
-         └── HTTP / HTTPS Upstreams (std::net + std::tls / SSE)
+   ├── Self-Managed Memory & Zero-Loss Spillover (`$CM_DIR/out_N.txt` + 8-slot RAM ring, cap 128K..1M)
+   ├── Passive Resource Meter (`[cm #N | Xms | +Y tok (sess Z tok)]`, opt-out: CODE_MODE_NO_METER=1)
+   └── Native Vyn McpHub + Fingerprint Schema Cache + 32-call Stdio Pipelining
 ```
 
 ## Request-Reduction & Token-Savings Breakthroughs (v3.3.0)
@@ -166,6 +147,7 @@ Restart your AI client after installing.
 - `CODE_MODE_PREWARM_MCP` — set `1` (or comma-separated server names) to pre-connect upstream MCP servers at startup.
 - `CODE_MODE_PREWARM_PY` — set `1` to eagerly pre-spawn `worker.py` at boot (default is lazy-spawn on first `py_exec`).
 - `CODE_MODE_MCP_CACHE` — set `0` to disable disk schema caching (`~/.gemini/config/code-mode-mcp-cache.json`).
+- `CODE_MODE_NO_METER` — set `1` to hide the 1-line `[cm #N | ...]` resource meter.
 - `CODE_MODE_DISABLE_VYN` (or `CODE_MODE_DISABLE_AXON`) — set `1` to force pure-Python fallback instead of `core_vyn/code_mode_core.dll`.
 - `CODE_MODE_PYTHON` — explicit `python.exe` path for `worker.py`.
 

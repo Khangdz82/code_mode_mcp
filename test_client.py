@@ -85,22 +85,27 @@ class _McpSession:
             raise RuntimeError("Server did not respond: %s" % self.proc.stderr.read())
         return json.loads(line)
 
+    def exec_tool(self, **kwargs):
+        return self.rpc("tools/call", {"name": "exec", "arguments": kwargs})
+
     def ax_exec(self, ops, cwd=None, max_output=24000, timeout=None):
         args = {"ops": ops, "max_output": max_output}
         if cwd is not None:
             args["cwd"] = cwd
         if timeout is not None:
             args["timeout"] = timeout
-        return self.rpc("tools/call", {"name": "ax_exec", "arguments": args})
+        return self.rpc("tools/call", {"name": "exec", "arguments": args})
 
-    def py_exec(self, code, cwd=None, timeout=60):
-        args = {"code": code, "timeout": timeout}
+    def py_exec(self, code, cwd=None, timeout=60, max_output=None):
+        args = {"py": code, "timeout": timeout}
         if cwd is not None:
             args["cwd"] = cwd
-        return self.rpc("tools/call", {"name": "py_exec", "arguments": args})
+        if max_output is not None:
+            args["max_output"] = max_output
+        return self.rpc("tools/call", {"name": "exec", "arguments": args})
 
     def py_reset(self):
-        return self.rpc("tools/call", {"name": "py_reset", "arguments": {}})
+        return self.rpc("tools/call", {"name": "exec", "arguments": {"reset": True}})
 
     def close(self):
         self.proc.stdin.close()
@@ -109,14 +114,14 @@ class _McpSession:
 
 
 def test_core_repl():
-    sess = _McpSession({"CODE_MODE_NO_UPSTREAMS": "1"})
+    sess = _McpSession({"CODE_MODE_NO_UPSTREAMS": "1", "CODE_MODE_NO_METER": "1"})
     try:
         init = sess.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test"}})
         print("initialize:", init["result"]["serverInfo"], "| protocol:", init["result"]["protocolVersion"])
 
         tools = [t["name"] for t in sess.rpc("tools/list")["result"]["tools"]]
         print("tools:", tools)
-        assert tools == ["ax_exec", "py_exec", "py_reset"], tools
+        assert tools == ["exec"], tools
 
         # Pure Vyn zero-Python cold call (no worker spawned yet)
         t_ax0 = time.perf_counter()
@@ -218,7 +223,8 @@ def test_core_repl():
             "assert 'return x + 1' in inspect.getsource(_f)\n"
             "p = subprocess.run([sys.executable, '-c', 'print(\"Việt Nam\")'], capture_output=True, text=True, encoding='utf-8')\n"
             "assert p.returncode == 0 and 'Việt Nam' in p.stdout, p.stderr\n"
-            "print(chr(10).join(f'L{i:04d}_' + 'x'*50 for i in range(1100)))"
+            "print(chr(10).join(f'L{i:04d}_' + 'x'*50 for i in range(1100)))",
+            max_output=24000,
         )
         t_feat = r_feat["result"]["content"][0]["text"]
         assert r_feat["result"]["isError"] is False, t_feat[:300]

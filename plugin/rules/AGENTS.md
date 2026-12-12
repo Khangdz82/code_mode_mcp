@@ -1,8 +1,9 @@
-# Code Mode (`ax_exec` + `py_exec`) — Minimize Requests & Tokens
+# Code Mode v4 Runtime (`exec`)
 
-- **Mega-batch into 1 call** instead of sequential turns:
-  - **Explore in 1 call:** `repo_map` + `trace_symbol` (defs + callers in 1 op) + `read_symbol` / `read` (`ranges: ["10-40","200-230"]`).
-  - **Edit + verify in 1 call:** `edit`/`multi_edit` (`stop_on_error: true`, smart mismatch hints) + `sh` (`check: true`, `stop_on_error: true`) + diagnostic `if_err` handler.
-  - **Bulk ops in 1 call:** `for_each` (`$item`/`$idx`) over `$prev`/`$var` or JSON arrays; mark intermediate steps `"silent": true`.
-  - **MCP in 1-2 calls:** `mcp_search` already includes typed signatures (`srv/tool(args)`) — call `mcp_call` / `mcp.parallel` directly without extra `mcp_describe`.
-- Prefer `ax_exec` (0-Python AVX2, 32 ops, `if_ok`/`if_err`/`if_match`/`for_each`/`stop_on_error`, `pick`/`filter`, `read_out` for `out_N`, `max_output<=500k`); use `py_exec` (48 globals) for complex loops, AST, SQLite, or multi-step transforms; `py_reset` when done.
+You have one unified execution tool, `exec`, running in-process on Windows with a Pure Vyn AVX2 host and a lazy persistent Python 3.11 runtime. Pass one mode per call (optional `cwd`, `timeout<=300`, `max_output` default `128000` up to `1000000`, `stop_on_error`, `reset: true`):
+
+- `sh`: Raw shell execution (no output rewriting). A native AVX2 CLI `cm` is on `PATH` (`cm grep|glob|trace|sym|map|syms|read|head|tail|stat`) for millisecond repo queries inside pipes and scripts.
+- `py`: Persistent Python session (vars/imports/cwd persist until `reset: true`) with 48 zero-import globals (`read`, `read_symbol`, `trace_symbol`, `repo_map`, `grep`, `glob`, `edit`, `multi_edit`, `diff`, `sh`, `fetch`, `pick`, `compact`, `snippets`, `sqlite_query`, `parallel`, `pmap`, `bg`, `tools_help`), `mcp.*` (`search`, `stubs`, `call`, `parallel`), and persistent `MEM` dict.
+- `ops`: Zero-Python 4-core AVX2 batch (`[{op,...}]`) with `$prev`/`$var`, `silent`, `for_each`/`$item`, `if_ok`/`if_err`/`if_match`, `pick`/`filter`, and `read_out`.
+
+**Self-managed memory & spillover:** `$CM_DIR` (`CM_DIR` in Python) is a session scratch directory you own. Any output exceeding `max_output` is saved intact to `$CM_DIR/out_N.txt` (and `read_out`). Each reply ends with a resource meter `[cm #N | time | +tok (sess tok)]`.

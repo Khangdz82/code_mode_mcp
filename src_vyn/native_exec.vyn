@@ -1508,7 +1508,7 @@ fn _nx_run_foreach_step(mut hub: HbHub, ostore: OutStore, base_cwd: str, step_ra
 fn nx_exec(mut hub: HbHub, ostore: OutStore, base_cwd: str, ops_raw: str, max_out: i64 = 24000, timeout_s: i64 = 60, stop_on_err_all: bool = false) -> NxOutcome {
     mut to_clamped := timeout_s
     if to_clamped < 1 { to_clamped = 1 }
-    if to_clamped > 150 { to_clamped = 150 }
+    if to_clamped > 300 { to_clamped = 300 }
     t_deadline := clock_ns() + to_clamped * 1000000000
     mut trimmed := ops_raw
     p0 := jx_skip_ws(trimmed, 0)

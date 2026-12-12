@@ -39,7 +39,12 @@ _TOOLKIT = build_toolkit({"mcp": _MCP_CLIENT})
 _BASE_BUILTINS = dict(vars(builtins))
 _BASE_BUILTINS.update(_TOOLKIT)
 
-STATE = {"__name__": "__main__", "__builtins__": _BASE_BUILTINS}
+STATE = {
+    "__name__": "__main__",
+    "__builtins__": _BASE_BUILTINS,
+    "CM_DIR": os.environ.get("CM_DIR", ""),
+    "MEM": {},
+}
 _EXEC_SEQ = 0
 
 
@@ -105,7 +110,7 @@ def execute(code, cwd=None):
         "ok": ok,
         "stdout": out.getvalue(),
         "stderr": err.getvalue(),
-        "value": repr(value)[:500000] if has_value else None,
+        "value": repr(value)[:1000000] if has_value else None,
         "has_value": has_value,
     }
 

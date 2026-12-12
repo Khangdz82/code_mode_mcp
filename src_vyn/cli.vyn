@@ -10,6 +10,7 @@ use std::path
 use src_vyn::jsonx
 use src_vyn::proc
 use src_vyn::hub
+use src_vyn::fast_fs
 
 fn _cl_home(api: PxApi) -> str {
     h1 := px_env_get(api, "USERPROFILE")
@@ -23,7 +24,7 @@ fn _cl_build_entry_json(self_exe: str, with_eager: bool) -> str {
     jx_kv_str(mut db, "command", self_exe)
     jx_kv_raw(mut db, "args", "[]")
     if with_eager {
-        jx_kv_raw(mut db, "tools", "{\"ax_exec\":{\"eager\":true},\"py_exec\":{\"eager\":true}}")
+        jx_kv_raw(mut db, "tools", "{\"exec\":{\"eager\":true}}")
     }
     db_push_byte(mut db, 125)
     return db_take_str(move db)
@@ -34,7 +35,7 @@ fn _cl_pretty_snippet(self_exe: str, with_eager: bool) -> str {
     db_push_str(mut db, "{\n  \"mcpServers\": {\n    \"code-mode\": {\n      \"command\": \"")
     jx_push_escaped(mut db, self_exe)
     if with_eager {
-        db_push_str(mut db, "\",\n      \"args\": [],\n      \"tools\": {\n        \"ax_exec\": {\"eager\": true},\n        \"py_exec\": {\"eager\": true}\n      }\n    }\n  }\n}")
+        db_push_str(mut db, "\",\n      \"args\": [],\n      \"tools\": {\n        \"exec\": {\"eager\": true}\n      }\n    }\n  }\n}")
     } else {
         db_push_str(mut db, "\",\n      \"args\": []\n    }\n  }\n}")
     }
@@ -155,7 +156,7 @@ fn cl_run_cli(api: PxApi, self_exe: str, base_dir: str) -> i32 {
     }
 
     if show_help {
-        println("Code Mode Antigravity v3.3.0 (Pure Vyn @shield MCP Host)")
+        println("Code Mode Antigravity v4.0.0 (Freehand x Pure Vyn @shield MCP Host)")
         println("Usage:")
         println("  code-mode.exe                    Start MCP stdio JSON-RPC 2.0 server")
         println("  code-mode.exe --preview          Dry-run preview (MCP snippet, configs, upstreams)")
@@ -388,4 +389,157 @@ fn cl_run_cli(api: PxApi, self_exe: str, base_dir: str) -> i32 {
 
     println("\nDone. Restart your AI agent to load Code Mode.")
     return 0
+}
+
+fn _cl_cm_resolve(cwd: str, p: str) -> str {
+    if str_len(p) == 0 or str_eq(p, ".") { return cwd }
+    if (str_len(p) >= 2 and str_byte(p, 1) == 58) or str_byte(p, 0) == 47 or str_byte(p, 0) == 92 { return p }
+    return path_join(cwd, p)
+}
+
+fn _cl_cm_parse_i64(s: str, def_v: i64) -> i64 {
+    n := str_len(s)
+    if n <= 0 { return def_v }
+    mut v := 0
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b < 48 or b > 57 { return def_v }
+        v = v * 10 + (b - 48)
+        i += 1
+    }
+    return v
+}
+
+// Fast native AVX2 CLI subcommands exposed as `cm <cmd> ...` inside Freehand `exec(sh=...)`!
+fn cl_run_cm_subcmd(api: PxApi) -> i32 {
+    argc := args_count()
+    if argc < 3 {
+        println("cm (Code Mode v4.0 Vyn AVX2 CLI): grep|glob|trace|sym|map|syms|read|head|tail|stat")
+        println("  cm grep [-i] [-F] [-l] [--flat] <pattern> [path]")
+        println("  cm glob <pattern> [path]")
+        println("  cm trace <symbol> [path]")
+        println("  cm sym <file> <sym1> [sym2...]")
+        println("  cm map [path] [limit_files]")
+        println("  cm syms [path]")
+        println("  cm read <file> [ranges_csv e.g. 1-40,200-230]")
+        println("  cm head <file> [n]  |  cm tail <file> [n]  |  cm stat <path>")
+        return 0
+    }
+    sub := args_get(2)
+    cwd := sys_cwd()
+    sc := wf_main_scratch(api)
+
+    if str_eq(sub, "grep") {
+        mut ic := false
+        mut urx := true
+        mut fo := false
+        mut grp := true
+        mut pat := ""
+        mut tgt := "."
+        mut i := 3
+        while i < argc {
+            a := args_get(i)
+            if str_eq(a, "-i") { ic = true }
+            else if str_eq(a, "-F") { urx = false }
+            else if str_eq(a, "-l") { fo = true }
+            else if str_eq(a, "--flat") { grp = false }
+            else if str_len(pat) == 0 { pat = a }
+            else { tgt = a }
+            i += 1
+        }
+        if str_len(pat) == 0 { println("Usage: cm grep [-i] [-F] [-l] [--flat] <pattern> [path]"); return 2 }
+        out := ff_grep_sc(api, sc, _cl_cm_resolve(cwd, tgt), pat, "", ic, urx, 0, 500, fo, false, grp)
+        if str_len(out) > 0 { println(out) }
+        return 0
+    }
+
+    if str_eq(sub, "glob") {
+        pat := if argc >= 4 { args_get(3) } else { "**/*" }
+        tgt := if argc >= 5 { args_get(4) } else { "." }
+        out := ff_glob_sc(api, sc, _cl_cm_resolve(cwd, tgt), pat, false, 2000)
+        if str_len(out) > 0 { println(out) }
+        return 0
+    }
+
+    if str_eq(sub, "trace") {
+        if argc < 4 { println("Usage: cm trace <symbol> [path]"); return 2 }
+        sym := args_get(3)
+        tgt := if argc >= 5 { args_get(4) } else { "." }
+        (ok_t, out_t) := ff_trace_symbol_sc(api, sc, _cl_cm_resolve(cwd, tgt), sym, "", 100, 3, 250000)
+        if str_len(out_t) > 0 { println(out_t) }
+        return if ok_t { 0 } else { 1 }
+    }
+
+    if str_eq(sub, "sym") {
+        if argc < 5 { println("Usage: cm sym <file> <sym1> [sym2...]"); return 2 }
+        full := _cl_cm_resolve(cwd, args_get(3))
+        mut syms := svec_new(argc, 256)
+        mut i := 4
+        while i < argc { svec_push(mut syms, args_get(i)); i += 1 }
+        (ok_s, out_s) := ff_read_symbol_sc(api, sc, full, syms, true, 250000)
+        svec_free(move syms)
+        if str_len(out_s) > 0 { println(out_s) }
+        return if ok_s { 0 } else { 1 }
+    }
+
+    if str_eq(sub, "map") {
+        tgt := if argc >= 4 { args_get(3) } else { "." }
+        lim := if argc >= 5 { _cl_cm_parse_i64(args_get(4), 150) } else { 150 }
+        out := ff_repo_map_sc(api, sc, _cl_cm_resolve(cwd, tgt), "", lim, 12)
+        if str_len(out) > 0 { println(out) }
+        return 0
+    }
+
+    if str_eq(sub, "syms") {
+        tgt := if argc >= 4 { args_get(3) } else { "." }
+        out := ff_find_symbols_sc(api, sc, _cl_cm_resolve(cwd, tgt), "", 500, true)
+        if str_len(out) > 0 { println(out) }
+        return 0
+    }
+
+    if str_eq(sub, "read") {
+        if argc < 4 { println("Usage: cm read <file> [ranges_csv]"); return 2 }
+        full := _cl_cm_resolve(cwd, args_get(3))
+        if argc >= 5 {
+            rs := args_get(4)
+            mut specs := svec_new(8, 128)
+            mut rp := 0
+            rn := str_len(rs)
+            while rp <= rn {
+                mut cm := str_find_byte(rs, 44, rp)
+                if cm < 0 { cm = rn }
+                if cm > rp { svec_push(mut specs, "" + str_slice(rs, rp, cm)) }
+                if cm >= rn { break }
+                rp = cm + 1
+            }
+            (ok_r, out_r) := ff_read_ranges_sc(api, sc, full, specs, true, 1000000)
+            svec_free(move specs)
+            if str_len(out_r) > 0 { println(out_r) }
+            return if ok_r { 0 } else { 1 }
+        }
+        txt := ff_read_slice_sc(api, sc, full, 1, 0, false, 1000000) or "__CM_ERR__"
+        if str_eq(txt, "__CM_ERR__") { println(f"Read failed: {full}"); return 1 }
+        if str_len(txt) > 0 { println(txt) }
+        return 0
+    }
+
+    if str_eq(sub, "head") or str_eq(sub, "tail") {
+        if argc < 4 { println(f"Usage: cm {sub} <file> [n]"); return 2 }
+        full := _cl_cm_resolve(cwd, args_get(3))
+        n := if argc >= 5 { _cl_cm_parse_i64(args_get(4), 50) } else { 50 }
+        txt := ff_head_tail_sc(api, sc, full, n, str_eq(sub, "tail")) or "__CM_ERR__"
+        if str_eq(txt, "__CM_ERR__") { println(f"{sub} failed: {full}"); return 1 }
+        if str_len(txt) > 0 { println(txt) }
+        return 0
+    }
+
+    if str_eq(sub, "stat") {
+        tgt := if argc >= 4 { args_get(3) } else { "." }
+        println(ff_stat_sc(api, sc, _cl_cm_resolve(cwd, tgt)))
+        return 0
+    }
+
+    println(f"Unknown cm subcommand '{sub}'. Run `cm` with no args for help.")
+    return 2
 }

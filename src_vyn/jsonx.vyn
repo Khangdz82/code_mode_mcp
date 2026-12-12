@@ -3,6 +3,7 @@
 use std::os
 use std::str
 use std::ds
+use std::fs
 
 struct DynBuf {
     ptr: i64
@@ -550,7 +551,7 @@ fn jx_utf8_len(s: str) -> i64 {
 }
 
 // UTF-8 safe head+tail middle truncation with optional zero-loss spillover handle (`out_id`)
-fn jx_truncate_utf8_with_id(text: str, max_chars: i64, out_id: str) -> str {
+fn jx_truncate_utf8_with_ref(text: str, max_chars: i64, out_id: str, out_path: str) -> str {
     if max_chars <= 0 { return text }
     total_chars := jx_utf8_len(text)
     if total_chars <= max_chars { return text }
@@ -602,14 +603,19 @@ fn jx_truncate_utf8_with_id(text: str, max_chars: i64, out_id: str) -> str {
     tail_s := str_slice(text, tail_start, n)
     omitted := total_chars - jx_utf8_len(head_s) - jx_utf8_len(tail_s)
 
-    mut db := db_new(str_len(head_s) + str_len(tail_s) + 128)
+    mut db := db_new(str_len(head_s) + str_len(tail_s) + 256)
     db_push_str(mut db, head_s)
     db_push_str(mut db, "\n... [truncated ")
     db_push_i64(mut db, omitted)
     if str_len(out_id) > 0 {
         db_push_str(mut db, " chars | full=")
         db_push_str(mut db, out_id)
-        db_push_str(mut db, ": read_out] ...\n")
+        db_push_str(mut db, ": read_out")
+        if str_len(out_path) > 0 {
+            db_push_str(mut db, " | file=")
+            db_push_str(mut db, out_path)
+        }
+        db_push_str(mut db, "] ...\n")
     } else {
         db_push_str(mut db, " chars] ...\n")
     }
@@ -617,8 +623,12 @@ fn jx_truncate_utf8_with_id(text: str, max_chars: i64, out_id: str) -> str {
     return db_take_str(move db)
 }
 
+fn jx_truncate_utf8_with_id(text: str, max_chars: i64, out_id: str) -> str {
+    return jx_truncate_utf8_with_ref(text, max_chars, out_id, "")
+}
+
 fn jx_truncate_utf8(text: str, max_chars: i64) -> str {
-    return jx_truncate_utf8_with_id(text, max_chars, "")
+    return jx_truncate_utf8_with_ref(text, max_chars, "", "")
 }
 
 // --- Native Zero-Python JSON Field Projector (`jx_pick_json`) ---
@@ -753,19 +763,24 @@ fn jx_pick_json(raw_json: str, spec: str) -> str {
     return db_take_str(move db)
 }
 
-// --- Zero-Loss In-Memory Output Spillover Ring Buffer (`OutStore`, 8 slots, max 4MB/slot) ---
+// --- Zero-Loss Disk+RAM Output Spillover Ring Buffer (`OutStore`, 8 slots, 8MB RAM/slot + unlimited disk file!) ---
 
 struct OutStore {
     seq: i64
     slots: i64 // raw i64[8*3]: [k*3+0]=id_num, [k*3+1]=ptr, [k*3+2]=len
+    dir: str
 }
 
-fn out_store_new() -> OutStore {
+fn out_store_new_in(dir: str) -> OutStore {
     unsafe {
         p := mem_alloc_aligned(8 * 3 * 8)
         if p != 0 { mem_set(p, 0, 8 * 3 * 8) }
-        return OutStore(seq = 0, slots = p)
+        return OutStore(seq = 0, slots = p, dir = dir)
     }
+}
+
+fn out_store_new() -> OutStore {
+    return out_store_new_in("")
 }
 
 fn out_store_free(move st: OutStore) {
@@ -781,11 +796,11 @@ fn out_store_free(move st: OutStore) {
     }
 }
 
-fn out_store_put(mut st: OutStore, text: str) -> str {
-    if st.slots == 0 { return "" }
+fn out_store_put_file(mut st: OutStore, text: str) -> (str, str) {
+    if st.slots == 0 { return ("", "") }
     n := str_len(text)
-    if n <= 0 { return "" }
-    mut cap_n := if n > 4194304 { 4194304 } else { n }
+    if n <= 0 { return ("", "") }
+    mut cap_n := if n > 8388608 { 8388608 } else { n }
     while cap_n > 0 and cap_n < n and (str_byte(text, cap_n) & 0xC0) == 0x80 { cap_n -= 1 }
     st.seq = st.seq + 1
     slot := (st.seq - 1) & 7
@@ -797,7 +812,7 @@ fn out_store_put(mut st: OutStore, text: str) -> str {
             ptr_write_i64(st.slots, slot * 3, 0)
             ptr_write_i64(st.slots, slot * 3 + 1, 0)
             ptr_write_i64(st.slots, slot * 3 + 2, 0)
-            return ""
+            return ("", "")
         }
         mem_copy(np, text as i64, cap_n)
         ptr_write_u8(np, cap_n, 0)
@@ -805,7 +820,20 @@ fn out_store_put(mut st: OutStore, text: str) -> str {
         ptr_write_i64(st.slots, slot * 3 + 1, np)
         ptr_write_i64(st.slots, slot * 3 + 2, cap_n)
     }
-    return f"out_{st.seq}"
+    oid := f"out_{st.seq}"
+    mut fpath := ""
+    if str_len(st.dir) > 0 {
+        cand := f"{st.dir}/{oid}.txt"
+        if fs_write_text(cand, text) {
+            fpath = cand
+        }
+    }
+    return (oid, fpath)
+}
+
+fn out_store_put(mut st: OutStore, text: str) -> str {
+    (oid, _) := out_store_put_file(mut st, text)
+    return oid
 }
 
 fn out_store_get(st: OutStore, id_raw: str) -> (bool, str) {
