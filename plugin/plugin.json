@@ -1,5 +1,5 @@
 {
   "name": "code-mode",
   "version": "5.1.0",
-  "description": "Code Mode x Freehand v5.1 (100% Pure Vyn Standalone AVX2): 1 tool `exec` (~135 tok schema), 47 native ops, 24 in-process `cm` cmds (FS/MCP/SQLite/CSV/Mem/Out), native x64 `vyn`, unified MemStore + $CM_DIR, 128k..1M smart error-digest spillover, and resource meter."
+  "description": "Code Mode x Freehand v5.1 (100% Pure Vyn Standalone AVX2): 1 tool `exec` (~155 tok schema), 48 native ops (incl. web_search), 25 in-process `cm` cmds (FS/search/MCP/SQLite/CSV/Mem/Out), native x64 `vyn`, unified MemStore + $CM_DIR, 128k..1M smart error-digest spillover, and resource meter."
 }

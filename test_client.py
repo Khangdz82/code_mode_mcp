@@ -35,6 +35,19 @@ class _TestHttpHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(html)
+        elif self.path.startswith("/ddg"):
+            html = (
+                '<html><body>'
+                '<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fvyn&amp;rut=1">Vyn <b>Code</b> Mode</a>'
+                '<a class="result__snippet">Fast &amp; exact <b>AVX2</b> MCP runtime.</a></div>'
+                '<div class="result"><a class="result__a" href="https://example.org/freehand">Freehand Paper</a>'
+                '<div class="result__snippet">Single unified tool architecture.</div></div>'
+                '</body></html>'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html)
         elif self.path.startswith("/blob"):
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -228,9 +241,9 @@ def test_core_ops_and_sh():
             r_m5 = sess.ops({"op": "mem_get", "key": "note"}, cwd=tmp)
             assert r_m5["result"]["content"][0]["text"].strip() == "hello from freehand", r_m5
             r_hp = sess.ops({"op": "help", "topic": "ops"}, cwd=tmp)
-            assert "47 native AVX2 ops" in r_hp["result"]["content"][0]["text"], r_hp
+            assert "48 native AVX2 ops" in r_hp["result"]["content"][0]["text"], r_hp
             r_chp = sess.sh("cm help cm", cwd=tmp)
-            assert "24 in-process" in r_chp["result"]["content"][0]["text"], r_chp
+            assert "25 in-process" in r_chp["result"]["content"][0]["text"], r_chp
             sess.reset()
             r_m6 = sess.ops({"op": "mem_list"}, cwd=tmp)
             assert "(empty)" in r_m6["result"]["content"][0]["text"], r_m6
@@ -260,7 +273,11 @@ def test_v5_native_superpowers():
 
     with tempfile.TemporaryDirectory() as tmp:
         snip_path = os.path.join(tmp, "snips.json")
-        sess = _McpSession({"CODE_MODE_NO_UPSTREAMS": "1", "CODE_MODE_SNIPPETS_PATH": snip_path})
+        sess = _McpSession({
+            "CODE_MODE_NO_UPSTREAMS": "1",
+            "CODE_MODE_SNIPPETS_PATH": snip_path,
+            "CODE_MODE_SEARCH_URL": f"http://127.0.0.1:{port}/ddg",
+        })
         try:
             sess.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "v5"}})
 
@@ -345,6 +362,14 @@ def test_v5_native_superpowers():
             assert "Hello World" in t_net and "ignored()" not in t_net, t_net
             assert '"k": 7' in t_net or '"k":7' in t_net, t_net
             assert hashlib.sha256(b"BIN12345_VYN_PURE").hexdigest() in t_net, t_net
+
+            # 5b. Standalone Pure Vyn web_search (ops + cm search)
+            r_ws = sess.ops({"op": "web_search", "query": "vyn code mode", "max_results": 5}, cwd=tmp)
+            t_ws = r_ws["result"]["content"][0]["text"]
+            assert r_ws["result"]["isError"] is False and "Vyn Code Mode — https://example.com/vyn" in t_ws and "Fast & exact AVX2 MCP runtime." in t_ws, t_ws
+            r_cms = sess.sh("cm search -n 2 vyn freehand", cwd=tmp)
+            t_cms = r_cms["result"]["content"][0]["text"]
+            assert r_cms["result"]["isError"] is False and "Freehand Paper — https://example.org/freehand" in t_cms, t_cms
 
             # 6. 4-core parallel sh_many
             r_shm = sess.ops({"op": "sh_many", "cmds": ["echo P1", "echo P2", "echo P3", "echo P4"]}, cwd=tmp)

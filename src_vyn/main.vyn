@@ -140,7 +140,7 @@ fn _cm_rpc_err(raw_id: str, code: i64, msg: str) -> str {
 // Single unified Code Mode x Freehand tool (`exec`, ~115 tokens total!).
 fn _cm_tools_list_json(hub: HbHub) -> str {
     summary := _cm_upstream_summary(hub)
-    desc := "Unified Code Mode x Freehand Pure Vyn runtime. Pass one: `ops` (47 native AVX2 ops + MCP), `sh` (shell + 24 in-process `cm` cmds), `vyn` (x64 Vyn), or `reset:true`. Shared `$CM_DIR`/MemStore; max_output<=1M + error-digest spillover. Call `{op:'help'}` or `cm help` for details. " + summary
+    desc := "Unified Code Mode x Freehand Pure Vyn runtime. Pass one: `ops` (48 native AVX2 ops + web/MCP), `sh` (shell + 25 in-process `cm` cmds), `vyn` (x64 Vyn), or `reset:true`. Shared `$CM_DIR`/MemStore; max_output<=1M + error-digest spillover. Call `{op:'help'}` or `cm help` for details. " + summary
 
     mut db := db_new(1024)
     db_push_str(mut db, "{\"tools\":[{\"name\":\"exec\",\"description\":\"")
@@ -508,7 +508,7 @@ fn main() -> i32 {
         if str_eq(method, "initialize") {
             req_proto := jx_obj_get_str(params, "protocolVersion")
             proto := if str_len(req_proto) > 0 { req_proto } else { "2025-06-18" }
-            instr := "Single tool `exec` (Code Mode x Freehand Pure Vyn): `ops` (47 native ops + MCP), `sh` (shell + 24 in-process `cm` cmds), `vyn` (x64 Vyn), `reset:true`. Shared `$CM_DIR`/MemStore; max_output<=1M + spill digest. " + _cm_upstream_summary(hub)
+            instr := "Single tool `exec` (Code Mode x Freehand Pure Vyn): `ops` (48 native ops + web/MCP), `sh` (shell + 25 in-process `cm` cmds), `vyn` (x64 Vyn), `reset:true`. Shared `$CM_DIR`/MemStore; max_output<=1M + spill digest. " + _cm_upstream_summary(hub)
             mut rdb := db_new(1024)
             db_push_str(mut rdb, "{\"protocolVersion\":\"")
             jx_push_escaped(mut rdb, proto)

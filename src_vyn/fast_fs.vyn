@@ -19,6 +19,7 @@ use std::crypto
 use std::csv
 use std::sqlite
 use std::net
+use std::fetch
 use src_vyn::jsonx
 use src_vyn::proc
 use src_vyn::fast_rx
@@ -3507,4 +3508,247 @@ fn ff_sqlite_query_sc(db_path: str, sql: str, params_raw: str, write_ok: bool = 
     jx_kv_i64(mut rdb, "last_rowid", lrid)
     db_push_byte(mut rdb, 125)
     return (true, db_take_str(move rdb))
+}
+
+// --- Pure Vyn Standalone Web Search (`ff_web_search`, 0 Python, DuckDuckGo HTML + Official API fallback) ---
+
+fn _ff_hex_val(b: i64) -> i64 {
+    if b >= 48 and b <= 57 { return b - 48 }
+    if b >= 65 and b <= 70 { return b - 55 }
+    if b >= 97 and b <= 102 { return b - 87 }
+    return -1
+}
+
+fn _ff_url_encode(s: str) -> str {
+    n := str_len(s)
+    mut db := db_new(n * 2 + 16)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i) & 255
+        is_unres := (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
+        if is_unres {
+            db_push_byte(mut db, b)
+        } else if b == 32 {
+            db_push_byte(mut db, 43) // '+'
+        } else {
+            hi := (b >> 4) & 15
+            lo := b & 15
+            db_push_byte(mut db, 37)
+            db_push_byte(mut db, if hi < 10 { 48 + hi } else { 55 + hi })
+            db_push_byte(mut db, if lo < 10 { 48 + lo } else { 55 + lo })
+        }
+        i += 1
+    }
+    return db_take_str(move db)
+}
+
+fn _ff_url_decode(s: str) -> str {
+    n := str_len(s)
+    mut db := db_new(n + 8)
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 37 and i + 2 < n {
+            h1 := _ff_hex_val(str_byte(s, i + 1))
+            h2 := _ff_hex_val(str_byte(s, i + 2))
+            if h1 >= 0 and h2 >= 0 {
+                db_push_byte(mut db, (h1 << 4) | h2)
+                i += 3
+                continue
+            }
+        } else if b == 43 {
+            db_push_byte(mut db, 32)
+            i += 1
+            continue
+        }
+        db_push_byte(mut db, b)
+        i += 1
+    }
+    return db_take_str(move db)
+}
+
+fn _ff_clean_html_inline(s: str) -> str {
+    n := str_len(s)
+    mut db := db_new(n + 16)
+    mut in_tag := false
+    mut last_sp := true
+    mut i := 0
+    while i < n {
+        b := str_byte(s, i)
+        if b == 60 { in_tag = true; i += 1; continue }
+        if b == 62 { in_tag = false; i += 1; continue }
+        if in_tag { i += 1; continue }
+        if b == 38 { // HTML entity
+            if i + 5 <= n and str_eq(str_slice(s, i, i + 5), "&amp;") { db_push_byte(mut db, 38); last_sp = false; i += 5; continue }
+            if i + 4 <= n and str_eq(str_slice(s, i, i + 4), "&lt;") { db_push_byte(mut db, 60); last_sp = false; i += 4; continue }
+            if i + 4 <= n and str_eq(str_slice(s, i, i + 4), "&gt;") { db_push_byte(mut db, 62); last_sp = false; i += 4; continue }
+            if i + 6 <= n and str_eq(str_slice(s, i, i + 6), "&quot;") { db_push_byte(mut db, 34); last_sp = false; i += 6; continue }
+            if i + 5 <= n and str_eq(str_slice(s, i, i + 5), "&#39;") { db_push_byte(mut db, 39); last_sp = false; i += 5; continue }
+            if i + 6 <= n and str_eq(str_slice(s, i, i + 6), "&#x27;") { db_push_byte(mut db, 39); last_sp = false; i += 6; continue }
+            if i + 6 <= n and str_eq(str_slice(s, i, i + 6), "&nbsp;") {
+                if not last_sp { db_push_byte(mut db, 32); last_sp = true }
+                i += 6; continue
+            }
+        }
+        if b == 32 or b == 9 or b == 10 or b == 13 {
+            if not last_sp { db_push_byte(mut db, 32); last_sp = true }
+        } else {
+            db_push_byte(mut db, b)
+            last_sp = false
+        }
+        i += 1
+    }
+    if db.len > 0 {
+        unsafe {
+            if ptr_read_u8(db.ptr, db.len - 1) == 32 { db.len = db.len - 1 }
+        }
+    }
+    return db_take_str(move db)
+}
+
+fn _ff_ddg_unwrap_url(raw_href: str) -> str {
+    h := _ff_clean_html_inline(raw_href)
+    u_pos := str_find(h, "uddg=", 0)
+    if u_pos >= 0 {
+        mut e := str_find_byte(h, 38, u_pos + 5)
+        if e < 0 { e = str_len(h) }
+        return _ff_url_decode(str_slice(h, u_pos + 5, e))
+    }
+    if str_starts_with(h, "//") { return "https:" + h }
+    return h
+}
+
+fn _ff_parse_ddg_html(html: str, max_results: i64) -> (i64, str) {
+    n := str_len(html)
+    mut out := db_new(1024)
+    mut pos := 0
+    mut cnt := 0
+    while pos < n and cnt < max_results {
+        cpos := str_find(html, "result__a", pos)
+        if cpos < 0 { break }
+        // Find enclosing `<a ...>` start & end
+        mut a_s := cpos
+        while a_s > 0 and str_byte(html, a_s) != 60 and cpos - a_s < 256 { a_s -= 1 }
+        a_gt := str_find_byte(html, 62, cpos)
+        if a_gt < 0 { break }
+        a_end := str_find(html, "</a>", a_gt + 1)
+        if a_end < 0 { break }
+
+        tag := str_slice(html, a_s, a_gt)
+        mut url := ""
+        hpos := str_find(tag, "href=\"", 0)
+        if hpos >= 0 {
+            he := str_find_byte(tag, 34, hpos + 6)
+            if he > hpos + 6 { url = _ff_ddg_unwrap_url(str_slice(tag, hpos + 6, he)) }
+        }
+        title := _ff_clean_html_inline(str_slice(html, a_gt + 1, a_end))
+
+        // Look ahead for optional `result__snippet` before next `result__a`
+        next_a := str_find(html, "result__a", a_end + 4)
+        bound := if next_a >= 0 { next_a } else { n }
+        mut snip := ""
+        spos := str_find(html, "result__snippet", a_end + 4)
+        if spos >= 0 and spos < bound {
+            s_gt := str_find_byte(html, 62, spos)
+            if s_gt > 0 and s_gt < bound {
+                mut s_end := str_find(html, "</a>", s_gt + 1)
+                s_end2 := str_find(html, "</div>", s_gt + 1)
+                if s_end < 0 or (s_end2 >= 0 and s_end2 < s_end) { s_end = s_end2 }
+                if s_end > s_gt and s_end <= bound {
+                    snip = _ff_clean_html_inline(str_slice(html, s_gt + 1, s_end))
+                }
+            }
+        }
+
+        if str_len(title) > 0 and str_len(url) > 0 {
+            cnt += 1
+            if cnt > 1 { db_push_byte(mut out, 10) }
+            db_push_i64(mut out, cnt)
+            db_push_str(mut out, ". ")
+            db_push_str(mut out, title)
+            db_push_str(mut out, " — ")
+            db_push_str(mut out, url)
+            if str_len(snip) > 0 {
+                db_push_str(mut out, "\n   ")
+                db_push_str(mut out, snip)
+            }
+        }
+        pos = a_end + 4
+    }
+    return (cnt, db_take_str(move out))
+}
+
+fn _ff_parse_wiki_opensearch(raw: str, max_results: i64) -> (i64, str) {
+    if str_len(raw) < 4 or str_byte(raw, 0) != 91 { return (0, "") }
+    mut top := jx_arr_items(raw)
+    if svec_len(top) < 4 { svec_free(move top); return (0, "") }
+    mut titles := jx_arr_items(svec_get(top, 1))
+    mut descs := jx_arr_items(svec_get(top, 2))
+    mut urls := jx_arr_items(svec_get(top, 3))
+    svec_free(move top)
+    mut lim := svec_len(titles)
+    if svec_len(urls) < lim { lim = svec_len(urls) }
+    if lim > max_results { lim = max_results }
+    mut out := db_new(1024)
+    mut i := 0
+    while i < lim {
+        t := jx_unquote(svec_get(titles, i))
+        u := jx_unquote(svec_get(urls, i))
+        d := if i < svec_len(descs) { jx_unquote(svec_get(descs, i)) } else { "" }
+        if i > 0 { db_push_byte(mut out, 10) }
+        db_push_i64(mut out, i + 1)
+        db_push_str(mut out, ". ")
+        db_push_str(mut out, t)
+        db_push_str(mut out, " — ")
+        db_push_str(mut out, u)
+        if str_len(d) > 0 { db_push_str(mut out, "\n   "); db_push_str(mut out, d) }
+        i += 1
+    }
+    svec_free(move titles); svec_free(move descs); svec_free(move urls)
+    return (lim, db_take_str(move out))
+}
+
+fn ff_web_search(api: PxApi, query: str, max_results: i64 = 8, to_ms: i64 = 15000) -> (bool, str) {
+    if str_len(query) == 0 { return (false, "Missing 'query'") }
+    mut lim := max_results
+    if lim < 1 { lim = 1 }
+    if lim > 20 { lim = 20 }
+    q_enc := _ff_url_encode(query)
+    hdrs := "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nAccept: text/html,application/json"
+
+    ov := px_env_get(api, "CODE_MODE_SEARCH_URL")
+    if str_len(ov) > 0 {
+        mut url := ov
+        qpos := str_find(url, "{q}", 0)
+        if qpos >= 0 {
+            url = str_slice(url, 0, qpos) + q_enc + str_slice(url, qpos + 3, str_len(url))
+        } else if str_find_byte(url, 63, 0) >= 0 {
+            url = f"{url}&q={q_enc}"
+        } else {
+            url = f"{url}?q={q_enc}"
+        }
+        fr := tk_fetch(url, "GET", hdrs, "", to_ms, true) or FetchResponse(ok_flag = false, status = 0, final_url = url, headers_raw = "", body = "", duration_us = 0)
+        if not fr.ok_flag { return (false, f"web_search HTTP {fr.status}") }
+        (cnt, parsed) := _ff_parse_ddg_html(fr.body, lim)
+        if cnt > 0 { return (true, parsed) }
+        (wcnt, wparsed) := _ff_parse_wiki_opensearch(fr.body, lim)
+        if wcnt > 0 { return (true, wparsed) }
+        return (true, "(no search results)")
+    }
+
+    ddg_url := f"https://html.duckduckgo.com/html/?q={q_enc}"
+    fr := tk_fetch(ddg_url, "GET", hdrs, "", to_ms, false) or FetchResponse(ok_flag = false, status = 0, final_url = ddg_url, headers_raw = "", body = "", duration_us = 0)
+    if fr.ok_flag and fr.status == 200 {
+        (cnt, parsed) := _ff_parse_ddg_html(fr.body, lim)
+        if cnt > 0 { return (true, parsed) }
+    }
+
+    // Clean official API fallback (Wikipedia OpenSearch JSON — never bypasses any bot challenge!)
+    w_url := f"https://en.wikipedia.org/w/api.php?action=opensearch&search={q_enc}&limit={lim}&format=json"
+    wfr := tk_fetch(w_url, "GET", "User-Agent: CodeMode-Vyn/5.1 (MCP Standalone)\r\nAccept: application/json", "", to_ms, false) or FetchResponse(ok_flag = false, status = 0, final_url = w_url, headers_raw = "", body = "", duration_us = 0)
+    if wfr.ok_flag and wfr.status == 200 {
+        (wcnt, wparsed) := _ff_parse_wiki_opensearch(wfr.body, lim)
+        if wcnt > 0 { return (true, wparsed) }
+    }
+    return (false, f"web_search returned no results (ddg_status={fr.status}, wiki_status={wfr.status})")
 }

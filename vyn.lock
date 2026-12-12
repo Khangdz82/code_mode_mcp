@@ -3,4 +3,4 @@ lock-version = 1
 package = "code-mode-antigravity"
 version = "5.1.0"
 entry = "src_vyn/main.vyn"
-content-fnv64 = "832c28adcd819d40"
+content-fnv64 = "75bb6887c10e5e90"

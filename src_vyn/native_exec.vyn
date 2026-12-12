@@ -141,13 +141,13 @@ fn mem_store_list(m: MemStore) -> str {
 fn nx_help_text(topic: str) -> str {
     t := _hb_lower_ascii(topic)
     if str_eq(t, "ops") {
-        return "47 native AVX2 ops:\n  Inspect: read(ranges), read_many(paths_from), read_symbol, trace_symbol, read_out, head, tail, stat, wc, hash_file\n  Data: read_csv, sqlite_query(RO default, write:true, params)\n  Edit/FS: create_file, write(append), edit(dry_run,show_diff), multi_edit(dry_run), diff(files), mkdir, cp, mv, rm\n  Search: glob, grep(grouped/flat), find_symbols, repo_map, ls, tree\n  Shell/Net: sh, sh_many, which, env, port_open, fetch, download\n  State: mem_set, mem_get, mem_list, mem_del, bg_run/status/wait/kill, snippet_save/run/list/delete\n  MCP: mcp_servers, mcp_search, mcp_stubs, mcp_describe, mcp_call, mcp_parallel, mcp_reload"
+        return "48 native AVX2 ops:\n  Inspect: read(ranges), read_many(paths_from), read_symbol, trace_symbol, read_out, head, tail, stat, wc, hash_file\n  Data: read_csv, sqlite_query(RO default, write:true, params)\n  Edit/FS: create_file, write(append), edit(dry_run,show_diff), multi_edit(dry_run), diff(files), mkdir, cp, mv, rm\n  Search: glob, grep(grouped/flat), find_symbols, repo_map, ls, tree, web_search\n  Shell/Net: sh, sh_many, which, env, port_open, fetch, download\n  State: mem_set, mem_get, mem_list, mem_del, bg_run/status/wait/kill, snippet_save/run/list/delete\n  MCP: mcp_servers, mcp_search, mcp_stubs, mcp_describe, mcp_call, mcp_parallel, mcp_reload"
     }
     if str_eq(t, "flow") {
         return "Pipeline control & compaction:\n  Vars: as:'v' -> $v, $prev, $0..$9, $mem.k (cross-turn MemStore)\n  Loop/Guard: for_each ($item/$idx), stop_on_error, if_ok/if_err/if_match/if_not_match/if_empty/if_nonempty\n  Compact: silent:true, pick:'a,b[].c', filter/invert_filter, head_lines, tail_lines, count_only"
     }
     if str_eq(t, "cm") {
-        return "24 in-process 0-spawn `cm` cmds (use in `sh`):\n  FS/Search: grep, count, glob, trace, sym, map, syms, read, head, tail, stat, wc, ls, tree, diff, edit, hash, port\n  Data/State/MCP: sql <db> <q> [--write], csv <f> [n], mem [ls|get|set|del|clear], out [list|last|id] [pat], mcp <servers|search|stubs|describe|call>, help [topic]"
+        return "25 in-process 0-spawn `cm` cmds (use in `sh`):\n  FS/Search: grep, count, glob, trace, sym, map, syms, read, head, tail, stat, wc, ls, tree, diff, edit, hash, port, search\n  Data/State/MCP: sql <db> <q> [--write], csv <f> [n], mem [ls|get|set|del|clear], out [list|last|id] [pat], mcp <servers|search|stubs|describe|call>, help [topic]"
     }
     if str_eq(t, "mcp") {
         return "MCP Hub (0 schema bloat): mcp_servers -> mcp_search(query) -> mcp_stubs(server) -> mcp_describe(target) -> mcp_call(target,arguments) | mcp_parallel(calls:[{target,arguments}]) | cm mcp ..."
@@ -158,7 +158,7 @@ fn nx_help_text(topic: str) -> str {
     if str_eq(t, "vyn") {
         return "Native x64 Vyn (`vyn`): compiled via `vync run` (~60ms cold, 0 cmd.exe). Auto-wraps snippets missing `fn main` with std::os/str/fs (+crypto/csv/sqlite on demand). `$CM_DIR` env is available."
     }
-    return "Code Mode x Freehand v5.1 (100% Pure Vyn):\n  Modes: `ops` (47 native AVX2 ops), `sh` (raw shell + 24 in-process `cm` cmds), `vyn` (x64 Vyn script), `reset:true`\n  Topics: help(topic='ops'|'flow'|'cm'|'mcp'|'mem'|'vyn') or `cm help <topic>`"
+    return "Code Mode x Freehand v5.1 (100% Pure Vyn):\n  Modes: `ops` (48 native AVX2 ops), `sh` (raw shell + 25 in-process `cm` cmds), `vyn` (x64 Vyn script), `reset:true`\n  Topics: help(topic='ops'|'flow'|'cm'|'mcp'|'mem'|'vyn') or `cm help <topic>`"
 }
 
 // --- Zero-Python Native Win32 Background Process Manager (`BgStore`, 16 slots, 0 idle CPU!) ---
@@ -856,11 +856,11 @@ fn _nx_html_to_text(raw: str) -> str {
 }
 
 fn _nx_is_readonly_op(op: str) -> bool {
-    return str_eq(op, "read") or str_eq(op, "read_many") or str_eq(op, "read_symbol") or str_eq(op, "trace_symbol") or str_eq(op, "repo_map") or str_eq(op, "head") or str_eq(op, "tail") or str_eq(op, "stat") or str_eq(op, "wc") or str_eq(op, "hash_file") or str_eq(op, "which") or str_eq(op, "env") or str_eq(op, "port_open") or str_eq(op, "read_csv") or str_eq(op, "diff") or str_eq(op, "glob") or str_eq(op, "grep") or str_eq(op, "find_symbols") or str_eq(op, "ls") or str_eq(op, "tree") or str_eq(op, "fetch")
+    return str_eq(op, "read") or str_eq(op, "read_many") or str_eq(op, "read_symbol") or str_eq(op, "trace_symbol") or str_eq(op, "repo_map") or str_eq(op, "head") or str_eq(op, "tail") or str_eq(op, "stat") or str_eq(op, "wc") or str_eq(op, "hash_file") or str_eq(op, "which") or str_eq(op, "env") or str_eq(op, "port_open") or str_eq(op, "read_csv") or str_eq(op, "diff") or str_eq(op, "glob") or str_eq(op, "grep") or str_eq(op, "find_symbols") or str_eq(op, "ls") or str_eq(op, "tree") or str_eq(op, "fetch") or str_eq(op, "web_search")
 }
 
 fn _nx_is_heavy_ro_op(op: str) -> bool {
-    return str_eq(op, "grep") or str_eq(op, "glob") or str_eq(op, "find_symbols") or str_eq(op, "read_symbol") or str_eq(op, "trace_symbol") or str_eq(op, "repo_map") or str_eq(op, "read_many") or str_eq(op, "fetch") or str_eq(op, "diff") or str_eq(op, "tree")
+    return str_eq(op, "grep") or str_eq(op, "glob") or str_eq(op, "find_symbols") or str_eq(op, "read_symbol") or str_eq(op, "trace_symbol") or str_eq(op, "repo_map") or str_eq(op, "read_many") or str_eq(op, "fetch") or str_eq(op, "web_search") or str_eq(op, "diff") or str_eq(op, "tree")
 }
 
 // Fast O(N) check whether a step uses conditional control flow, fail-fast stop, or `for_each` fan-out.
@@ -1571,6 +1571,15 @@ fn _nx_run_ro_step_sc(api: PxApi, sc: i64, base_cwd: str, op: str, step_j: str, 
         fr := tk_fetch(url, meth, hdrs, body, to_s * 1000, priv) or FetchResponse(ok_flag = false, status = 0, final_url = url, headers_raw = "", body = "Fetch error", duration_us = 0)
         clean_body := if not want_raw and _nx_is_html_resp(fr.headers_raw, fr.body) { _nx_html_to_text(fr.body) } else { fr.body }
         return (fr.ok_flag, op, f"[{fr.status}] {clean_body}")
+    }
+
+    if str_eq(op, "web_search") {
+        q := jx_obj_get_str(step_j, "query")
+        if str_len(q) == 0 { return (false, op, "Missing 'query'") }
+        mr := jx_obj_get_i64(step_j, "max_results", 8)
+        to_s := _nx_rem_s(t_deadline, jx_obj_get_i64(step_j, "timeout", 15), 45)
+        (ok_w, res_w) := ff_web_search(api, q, mr, to_s * 1000)
+        return (ok_w, op, res_w)
     }
 
     return (false, op, f"Unknown ax_exec op '{op}'")

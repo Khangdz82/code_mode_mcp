@@ -413,7 +413,7 @@ fn _cl_cm_parse_i64(s: str, def_v: i64) -> i64 {
 fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
     argc := svec_len(argv)
     if argc < 1 {
-        return (true, "cm (Code Mode x Freehand v5.1 Pure Vyn AVX2 CLI — 24 cmds):\n  FS/Search: grep|count|glob|trace|sym|map|syms|read|head|tail|stat|wc|ls|tree|diff|edit|hash|port\n  Data/State/MCP: sql <db> <q> [--write] | csv <file> [limit] | mem [ls|get|set|del|clear] | out [list|last|id] [pat] | mcp <servers|search|stubs|describe|call> | help [topic]")
+        return (true, "cm (Code Mode x Freehand v5.1 Pure Vyn AVX2 CLI — 25 cmds):\n  FS/Search: grep|count|glob|trace|sym|map|syms|read|head|tail|stat|wc|ls|tree|diff|edit|hash|port|search\n  Data/State/MCP: sql <db> <q> [--write] | csv <file> [limit] | mem [ls|get|set|del|clear] | out [list|last|id] [pat] | mcp <servers|search|stubs|describe|call> | help [topic]")
     }
     sub := svec_get(argv, 0)
     sc := wf_main_scratch(api)
@@ -609,6 +609,27 @@ fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
         if argc < 2 { return (false, "Usage: cm csv <file> [limit]") }
         lim := if argc >= 3 { _cl_cm_parse_i64(svec_get(argv, 2), 500) } else { 500 }
         return ff_read_csv_json_sc(api, sc, _cl_cm_resolve(cwd, svec_get(argv, 1)), 44, lim)
+    }
+
+    if str_eq(sub, "search") {
+        if argc < 2 { return (false, "Usage: cm search [-n <max>] <query...>") }
+        mut lim := 8
+        mut qdb := db_new(128)
+        mut si := 1
+        while si < argc {
+            a := svec_get(argv, si)
+            if str_eq(a, "-n") and si + 1 < argc {
+                lim = _cl_cm_parse_i64(svec_get(argv, si + 1), 8)
+                si += 2
+                continue
+            }
+            if qdb.len > 0 { db_push_byte(mut qdb, 32) }
+            db_push_str(mut qdb, a)
+            si += 1
+        }
+        q := db_take_str(move qdb)
+        if str_len(q) == 0 { return (false, "Usage: cm search [-n <max>] <query...>") }
+        return ff_web_search(api, q, lim, 15000)
     }
 
     return (false, f"Unknown cm subcommand '{sub}'. Run `cm` with no args for help.")
