@@ -157,7 +157,7 @@ fn cl_run_cli(api: PxApi, self_exe: str, base_dir: str) -> i32 {
     }
 
     if show_help {
-        println("Code Mode Antigravity v4.0.0 (Freehand x Pure Vyn @shield MCP Host)")
+        println("Code Mode Antigravity v5.0.0 (100% Pure Vyn Standalone @shield MCP Host)")
         println("Usage:")
         println("  code-mode.exe                    Start MCP stdio JSON-RPC 2.0 server")
         println("  code-mode.exe --preview          Dry-run preview (MCP snippet, configs, upstreams)")
@@ -183,12 +183,9 @@ fn cl_run_cli(api: PxApi, self_exe: str, base_dir: str) -> i32 {
     cursor_cfg := path_join(path_join(home, ".cursor"), "mcp.json")
     windsurf_cfg := path_join(path_join(path_join(home, ".codeium"), "windsurf"), "mcp_config.json")
 
-    worker_py := path_join(base_dir, "worker.py")
     plugin_src := path_join(base_dir, "plugin")
-    dll_path := path_join(path_join(base_dir, "core_vyn"), "code_mode_core.dll")
     println(f"Exe     : {self_exe}")
-    println(f"Worker  : {worker_py} (exists={fs_is_file(worker_py)})")
-    println(f"VynCore : {dll_path} (exists={fs_is_file(dll_path)})")
+    println("Runtime : 100% Pure Vyn AVX2 (0 Python, 0 DLL, 0 TCP Bridge)")
     println(f"Plugin  : {plugin_src} (exists={fs_is_dir(plugin_src)})")
     println("")
     println(_cl_pretty_snippet(self_exe, true))
@@ -416,7 +413,7 @@ fn _cl_cm_parse_i64(s: str, def_v: i64) -> i64 {
 fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
     argc := svec_len(argv)
     if argc < 1 {
-        return (true, "cm (Code Mode v4.0 Vyn AVX2 CLI): grep|count|glob|trace|sym|map|syms|read|head|tail|stat|wc|ls|tree|diff|edit\n  cm grep|count [-i] [-F] [-l] [--flat] <pattern> [path]\n  cm glob <pattern> [path]  |  cm ls [path]  |  cm tree [path] [depth]\n  cm trace <symbol> [path]  |  cm sym <file> <sym1> [sym2...]  |  cm map [path] [limit]\n  cm read <file> [ranges_csv]  |  cm head/tail <file> [n]  |  cm wc/stat <path>  |  cm diff <a> <b>  |  cm edit <file> <old> <new>")
+        return (true, "cm (Code Mode v5.0 Pure Vyn AVX2 CLI): grep|count|glob|trace|sym|map|syms|read|head|tail|stat|wc|ls|tree|diff|edit|hash|port\n  cm grep|count [-i] [-F] [-l] [--flat] <pattern> [path]\n  cm glob <pattern> [path]  |  cm ls [path]  |  cm tree [path] [depth]\n  cm trace <symbol> [path]  |  cm sym <file> <sym1> [sym2...]  |  cm map [path] [limit]\n  cm read <file> [ranges_csv]  |  cm head/tail <file> [n]  |  cm wc/stat/hash <path>\n  cm diff <a> <b>  |  cm edit <file> <old> <new>  |  cm port <host> <port>")
     }
     sub := svec_get(argv, 0)
     sc := wf_main_scratch(api)
@@ -578,6 +575,18 @@ fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
         new_s := svec_get(argv, 3)
         ra := argc >= 5 and str_eq(svec_get(argv, 4), "--all")
         return ff_edit_sc(api, sc, full, old_s, new_s, ra, -1, false)
+    }
+
+    if str_eq(sub, "hash") {
+        if argc < 2 { return (false, "Usage: cm hash <file>") }
+        return ff_hash_sha256_sc(api, sc, _cl_cm_resolve(cwd, svec_get(argv, 1)))
+    }
+
+    if str_eq(sub, "port") {
+        if argc < 3 { return (false, "Usage: cm port <host> <port>") }
+        pno := _cl_cm_parse_i64(svec_get(argv, 2), 0)
+        if pno <= 0 or pno > 65535 { return (false, "Invalid port (1..65535)") }
+        return (true, if ff_port_open(svec_get(argv, 1), pno) { "open" } else { "closed" })
     }
 
     return (false, f"Unknown cm subcommand '{sub}'. Run `cm` with no args for help.")

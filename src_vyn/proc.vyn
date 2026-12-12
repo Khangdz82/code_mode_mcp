@@ -426,7 +426,7 @@ fn px_proc_empty() -> PxProc {
 }
 
 @shield
-fn px_spawn_pipes(api: PxApi, cmd_line: str, cwd: str, env_keys: StrVec, env_vals: StrVec) -> PxProc ! i64 {
+fn px_spawn_pipes(api: PxApi, cmd_line: str, cwd: str, env_keys: StrVec, env_vals: StrVec, merge_stderr: bool = false) -> PxProc ! i64 {
     sa := ffi_alloc(32)
     ffi_write_u32_le(sa, 0, 24) // sizeof(SECURITY_ATTRIBUTES) = 24
     ffi_write_i64(sa, 1, 0)
@@ -448,21 +448,23 @@ fn px_spawn_pipes(api: PxApi, cmd_line: str, cwd: str, env_keys: StrVec, env_val
     _ := ffi_call3(api.f_shinfo, in_w, 1, 0)
     _ := ffi_call3(api.f_shinfo, out_r, 1, 0)
 
-    // Open NUL for child stderr
-    wnul := px_to_wide_alloc(api, "NUL")
+    // Open NUL for child stderr unless merge_stderr is requested (combines stdout+stderr into out_w!)
     av := ffi_alloc(128)
     mut h_nul := 0
-    unsafe {
-        ptr_write_i64(av, 0, wnul)
-        ptr_write_i64(av, 1, 0x40000000) // GENERIC_WRITE
-        ptr_write_i64(av, 2, 7)          // FILE_SHARE_R|W|D
-        ptr_write_i64(av, 3, sa)         // inheritable
-        ptr_write_i64(av, 4, 3)          // OPEN_EXISTING
-        ptr_write_i64(av, 5, 0)
-        ptr_write_i64(av, 6, 0)
-        h_nul = c_call_v(api.f_cfw, 7, av)
+    if not merge_stderr {
+        wnul := px_to_wide_alloc(api, "NUL")
+        unsafe {
+            ptr_write_i64(av, 0, wnul)
+            ptr_write_i64(av, 1, 0x40000000) // GENERIC_WRITE
+            ptr_write_i64(av, 2, 7)          // FILE_SHARE_R|W|D
+            ptr_write_i64(av, 3, sa)         // inheritable
+            ptr_write_i64(av, 4, 3)          // OPEN_EXISTING
+            ptr_write_i64(av, 5, 0)
+            ptr_write_i64(av, 6, 0)
+            h_nul = c_call_v(api.f_cfw, 7, av)
+        }
+        ffi_free(wnul)
     }
-    ffi_free(wnul)
     ffi_free(sa)
 
     // Save & set temporary environment overrides
