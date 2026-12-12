@@ -2,10 +2,10 @@
 
 **Zero-Python native AVX2 execution (`ax_exec`), a lazy-warmed persistent Python 3.11 REPL (`py_exec` / `py_reset`), and Cloudflare-style progressive MCP orchestration in one lightweight binary.**
 
-Instead of flooding agent context with dozens of raw MCP tool schemas and paying an LLM round-trip per read, grep, or shell call, Code Mode exposes **3 tools** (`ax_exec`, `py_exec`, `py_reset`, **~331 tokens total** vs Cloudflare's ~1,000-token baseline):
+Instead of flooding agent context with dozens of raw MCP tool schemas and paying an LLM round-trip per read, grep, or shell call, Code Mode exposes **3 tools** (`ax_exec`, `py_exec`, `py_reset`, **~368 tokens total** vs Cloudflare's ~1,000-token baseline):
 
-- **`ax_exec`** runs **31 native ops** (file, structural `read_symbol`, `repo_map`, 5-tier AVX2 `grep`, `glob`, edit, shell with ANSI/CR scrub, HTTP/HTML-to-text, zero-loss `read_out`, and pipelined upstream MCP) **100% natively in Pure Axon (`-O3 --simd=avx2 --shield`)** — **0.88 ms** cold start, 4-core lock-free parallelism, **0 Python processes**, and zero-waste `"silent": true` / `$var` / `pick` / `filter` pipelines.
-- **`py_exec` / `py_reset`** spins up a persistent Python 3.11 session **lazily on first Python call** with **47 zero-import built-in tools** (including `read_symbol`, `repo_map`, `pick`, `compact`, durable `snippets`, `sqlite_query`, `read_csv`, and multi-server pipelined `mcp.parallel`).
+- **`ax_exec`** runs **32 native ops** (file, multi-range `read`, structural `read_symbol`, `trace_symbol`, `repo_map`, 5-tier AVX2 `grep`, `glob`, smart-hint `edit`, shell with ANSI/CR scrub, HTTP/HTML-to-text, zero-loss `read_out`, and pipelined upstream MCP) **100% natively in Pure Vyn/Axon (`-O3 --simd=avx2 --shield`)** — **0.91 ms** cold start, 4-core lock-free parallelism, **0 Python processes**, plus 1-request mega-batching (`for_each`/`$item`, `stop_on_error`, `if_ok`/`if_err`/`if_match`, `"silent": true`, `$var`, `pick`, `filter`).
+- **`py_exec` / `py_reset`** spins up a persistent Python 3.11 session **lazily on first Python call** with **48 zero-import built-in tools** (including `read(ranges=...)`, `read_symbol`, `trace_symbol`, `repo_map`, `pick`, `compact`, durable `snippets`, `sqlite_query`, `read_csv`, and multi-server pipelined `mcp.parallel`).
 
 ## Why Two Tiers?
 
@@ -44,17 +44,22 @@ code-mode.exe  [Pure Axon v1.2.2 · -O3 --simd=avx2 --shield · 485 KB]
          └── HTTP / HTTPS Upstreams (std::net + std::tls / SSE)
 ```
 
-## Token-Savings & Breakthroughs (v3.2.0)
+## Request-Reduction & Token-Savings Breakthroughs (v3.3.0)
 
-| Real-World Scenario | Baseline (tok) | v3.2.0 (tok) | Saved | Latency |
+| Real-World Workflow | Before | v3.3.0 | Saved | Latency |
 |---|---:|---:|---:|---:|
-| **Tool schema prompt (`tools/list`)** | ~1,000 *(Cloudflare)* | **~331** | **66.9%** | `0 ms` |
-| **Inspect 2 functions in 2,600L file (`read` → `read_symbol`)** | 28,076 | **972** | **96.5%** | `1.11 ms` |
-| **Full 229-file `std/` atlas (`tree`+`find_symbols` → `repo_map`)** | 65,765 | **8,177** | **87.6%** | `6.23 ms` |
-| **3-step pipeline (all outputs → `silent` + `$var`)** | 361 | **26** | **92.8%** | `2.14 ms` |
-| **55 KB JSON response (raw → native `pick`)** | 14,655 | **15** | **99.9%** | `1.05 ms` |
-| **Noisy ANSI/CR build log (raw → auto-scrub + `filter`)** | 3,697 | **12** | **99.7%** | `54.0 ms` |
-| **4-file `^fn ` grep (flat → grouped `@file`, 100% lossless)** | 2,571 | **2,280** | **11.3%** | `1.10 ms` |
+| **Trace symbol def + body + callers (`trace_symbol`)** | 3–4 reqs | **1 req** | **-75% reqs** | `1.74 ms` |
+| **Read 3 non-contiguous slices in 3,000L file (`ranges`)** | 3 reqs | **1 req** | **-67% reqs** | `0.99 ms` |
+| **Grep + refactor 15 files (`for_each` + `$item`)** | 16 reqs | **1 req** | **-94% reqs** | `12.17 ms` |
+| **Gated edit → check → verify → `if_err` handler** | 4 reqs | **1 req** | **-75% reqs** | `0.94 ms` |
+| **Tool schema prompt (`tools/list`)** | ~1,000 tok *(Cloudflare)* | **~368 tok** | **-63.2% tok** | `0 ms` |
+| **Inspect 2 functions in 2,600L file (`read` → `read_symbol`)** | 31,595 tok | **972 tok** | **-96.9% tok** | `1.14 ms` |
+| **Full 229-file `std/` atlas (`tree`+`find_symbols` → `repo_map`)** | 65,765 tok | **8,177 tok** | **-87.6% tok** | `6.23 ms` |
+| **55 KB JSON response (raw → native `pick`)** | 14,655 tok | **15 tok** | **-99.9% tok** | `1.14 ms` |
+| **Noisy ANSI/CR build log (raw → auto-scrub + `filter`)** | 3,697 tok | **12 tok** | **-99.7% tok** | `53.0 ms` |
+
+- **1-Request Pipeline Control Flow:** `for_each` (`$item`/`${item}`/`$idx`/`${idx}`), `stop_on_error` (top-level or per-step), and conditional guards (`if_ok`, `if_err` diagnostic handlers that still run after halt, `if_match`/`if_not_match`, `if_empty`/`if_nonempty`).
+- **Zero-Retry Smart Diagnostics:** `edit`/`multi_edit` attach exact match lines (`L42, L118`) on ambiguity (`409`) and nearest-anchor context snippet on miss (`404`); `mcp_call` errors automatically attach `[expected: srv/tool(arg: type)]` from cache.
 
 - **5× Higher `max_output` (`500,000` chars) + Zero-Loss `OutStore` Spillover:** Never lose data on truncation — any response exceeding `max_output` is stored intact in an 8-slot in-memory ring buffer (`out_1..out_8`, up to 4 MB/slot) and inspectable via `read_out` (line slices, AVX2 `pattern` grep, `filter`, `pick`, `head_lines`/`tail_lines`).
 - **Zero-Noise Execution Pipelines:** Mark intermediate steps `"silent": true` with `"as": "var"` (`$var` bindings, intra-wave dependency safe, fail-loud on errors), plus per-step native `"pick"`, `"filter"`/`"invert_filter"`, `"head_lines"`, `"tail_lines"`, and `"count_only"`.
@@ -100,22 +105,22 @@ print({"hits": len(hits), "tests_ok": all(c.ok for c in checks), "mcp": len(resu
 
 ## Built-in Tool Reference
 
-### Inside `ax_exec` (31 Native Axon Ops)
+### Inside `ax_exec` (32 Native Axon Ops)
 
 | Category | Ops |
 |---|---|
-| **Files & Inspect** | `read`, `read_many` (`paths`/`paths_from`), `read_symbol`, `read_out` (`out_N`/`last`/`list`), `head`, `tail`, `stat` |
-| **Create, Edit & FS** | `create_file`, `write`, `edit`, `multi_edit`, `diff`, `mkdir`, `cp`, `mv`, `rm` |
+| **Files & Inspect** | `read` (`ranges`), `read_many` (`paths`/`paths_from`), `read_symbol`, `trace_symbol`, `read_out` (`out_N`/`last`/`list`), `head`, `tail`, `stat` |
+| **Create, Edit & FS** | `create_file`, `write`, `edit` (smart hints), `multi_edit`, `diff`, `mkdir`, `cp`, `mv`, `rm` |
 | **Search & Code Atlas** | `glob`, `grep` (5-tier AVX2, grouped `@file`), `find_symbols`, `repo_map`, `ls`, `tree` |
 | **Shell & Web** | `sh` (ANSI/CR scrubbed unless `raw_ansi: true`), `fetch` (auto HTML-to-text unless `raw: true`) |
-| **Upstream MCP** | `mcp_servers`, `mcp_search` (camelCase/partial), `mcp_stubs`, `mcp_describe`, `mcp_call`, `mcp_reload` |
-| **Per-Step Modifiers** | `as` (`$var`), `silent`/`hide`, `pick`, `filter` (`invert_filter`, `filter_icase`), `head_lines`, `tail_lines`, `count_only` |
+| **Upstream MCP** | `mcp_servers`, `mcp_search` (camelCase/partial + typed sigs), `mcp_stubs`, `mcp_describe`, `mcp_call` (error sig hints), `mcp_reload` |
+| **Control Flow & Modifiers** | `as` (`$var`), `silent`/`hide`, `for_each` (`$item`/`$idx`), `stop_on_error`, `if_ok`/`if_err`/`if_match`/`if_not_match`/`if_empty`/`if_nonempty`, `pick`, `filter`, `head_lines`, `tail_lines`, `count_only` |
 
-### Inside `py_exec` (47 Built-in Globals)
+### Inside `py_exec` (48 Built-in Globals)
 
 | Category | Functions |
 |---|---|
-| **Read & Inspect (8)** | `read`, `read_many`, `read_symbol`, `read_bytes`, `head`, `tail`, `stat`, `hash_file` |
+| **Read & Inspect (9)** | `read` (`ranges`), `read_many`, `read_symbol`, `trace_symbol`, `read_bytes`, `head`, `tail`, `stat`, `hash_file` |
 | **Create, Edit & FS (10)** | `create_file`, `write`, `write_bytes`, `edit`, `multi_edit`, `diff`, `mkdir`, `cp`, `mv`, `rm` |
 | **Search & Code Atlas (6)** | `glob`, `grep`, `ls`, `tree`, `find_symbols`, `repo_map` |
 | **Shell & Env (6)** | `sh`, `sh_many`, `which`, `env`, `pwd`, `cd` |

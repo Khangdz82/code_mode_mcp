@@ -1213,6 +1213,29 @@ fn hb_stubs_str(mut hub: HbHub, server_filter: str, limit: i64 = 120) -> str {
     return db_take_str(move out)
 }
 
+// Fast 0-spawn cached signature lookup for attaching `[expected: srv/sig]` hints on `mcp_call` errors.
+fn hb_tool_sig_hint(mut hub: HbHub, server: str, tool: str) -> str {
+    idx := _hb_find_server(hub, server)
+    if idx < 0 { return "" }
+    tarr := _hb_tools_for_idx(mut hub, idx, false) or return ""
+    mut items := jx_arr_items(tarr)
+    ic := svec_len(items)
+    nt := hb_norm_name(tool)
+    mut sig := ""
+    mut i := 0
+    while i < ic {
+        tj := svec_get(items, i)
+        tn := jx_obj_get_str(tj, "name")
+        if str_eq(tn, tool) or str_eq(hb_norm_name(tn), nt) {
+            sig = hb_format_signature(tj)
+            break
+        }
+        i += 1
+    }
+    svec_free(move items)
+    return sig
+}
+
 fn hb_describe_str(mut hub: HbHub, target: str, tool_in: str) -> str ! i64 {
     mut srv := target
     mut tool := tool_in

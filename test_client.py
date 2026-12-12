@@ -426,7 +426,7 @@ try:
 except Exception:
     pass
 
-# 8. v3.2 token-saving tools (read_symbol, repo_map, pick, compact, snippets) & tools_help (47-tool suite)
+# 8. v3.2/v3.3 token & request-saving tools (read_symbol, trace_symbol, repo_map, pick, compact, snippets) & tools_help (48-tool suite)
 sym_out = read_symbol("src/sub/helper.py", ["greet"])
 assert "@helper.py:1-2 (function greet)" in sym_out and "return 'hi'" in sym_out, sym_out
 rm_out = repo_map(".")
@@ -440,7 +440,7 @@ assert snippets.delete("double_val")["deleted"] is True
 
 help_all = tools_help()
 help_lines = help_all.splitlines()
-assert len(help_lines) == 47, f"expected 47 tools, got {{len(help_lines)}}:\\n{{help_all}}"
+assert len(help_lines) == 48, f"expected 48 tools, got {{len(help_lines)}}:\\n{{help_all}}"
 assert "read(" in help_all and "read_symbol(" in help_all and "repo_map(" in help_all and "snippets" in help_all and "mcp" in help_all
 print(f"TOOLKIT_OK tools={{len(help_lines)}} sh_many_s={{par_elapsed:.3f}}")
 """

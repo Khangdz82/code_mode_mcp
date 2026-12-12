@@ -154,9 +154,47 @@ def _walk_files(root=".", ignore=DEFAULT_IGNORES, include_hidden=False):
             stack.append(sub)
 
 
-def read(path, start_line=None, end_line=None, numbered=False, max_chars=None, encoding="utf-8", errors="replace"):
-    """Read a text file, optionally slicing 1-based inclusive line numbers or adding line prefixes."""
+def _parse_range_spec_py(spec):
+    if isinstance(spec, (tuple, list)) and len(spec) == 2:
+        return max(1, int(spec[0])), int(spec[1])
+    s = str(spec).strip()
+    for sep in ("..", "-", ":"):
+        if sep in s:
+            a, b = s.split(sep, 1)
+            sl = int(a.strip()) if a.strip() else 1
+            el = int(b.strip()) if b.strip() else 0
+            return max(1, sl), el
+    v = int(s)
+    return max(1, v), max(1, v)
+
+
+def read(path, start_line=None, end_line=None, numbered=False, max_chars=None, encoding="utf-8", errors="replace", ranges=None):
+    """Read a text file, optionally slicing 1-based inclusive line numbers, multi-ranges (e.g. ['10-40','200-230']), or adding line prefixes."""
     target = _resolve_path(path)
+    if ranges is not None:
+        specs = [x.strip() for x in ranges.split(",") if x.strip()] if isinstance(ranges, str) else list(ranges)
+        if not specs:
+            return ""
+        num_r = True if numbered is False else bool(numbered)
+        with open(target, "r", encoding=encoding, errors=errors) as fh:
+            all_lines = fh.read().splitlines()
+        out_parts = []
+        n_total = len(all_lines)
+        for sp in specs:
+            sl, el = _parse_range_spec_py(sp)
+            if el > 0 and el < sl:
+                continue
+            hi = min(n_total, el) if el > 0 else n_total
+            if len(specs) >= 2:
+                out_parts.append(f"@@ L{sl}-{el if el > 0 else 'EOF'} @@")
+            for lno in range(sl, hi + 1):
+                if lno <= n_total:
+                    out_parts.append(f"{lno}: {all_lines[lno - 1]}" if num_r else all_lines[lno - 1])
+        text = "\n".join(out_parts)
+        if max_chars is not None and len(text) > max_chars:
+            return text[:max_chars] + f"\n... [truncated {len(text) - max_chars} chars]"
+        return text
+
     if start_line is not None and start_line < 1:
         raise ValueError("start_line must be >= 1")
     if end_line is not None and start_line is not None and end_line < start_line:
@@ -347,6 +385,47 @@ def write_bytes(path, data, create_dirs=True):
     return {"path": target, "bytes": len(raw)}
 
 
+def _edit_diag_409_py(text, old):
+    lines_out = []
+    pos = 0
+    total = 0
+    while True:
+        m = text.find(old, pos)
+        if m < 0:
+            break
+        total += 1
+        if len(lines_out) < 8:
+            lno = text.count("\n", 0, m) + 1
+            ls = text.rfind("\n", 0, m) + 1
+            le = text.find("\n", ls)
+            sn = (text[ls:] if le < 0 else text[ls:le]).rstrip("\r")[:90]
+            lines_out.append(f"  L{lno}: {sn}")
+        pos = m + len(old)
+    if not lines_out:
+        return ""
+    extra = f"\n  ... (+{total - len(lines_out)} more)" if total > len(lines_out) else ""
+    return "\nMatches:\n" + "\n".join(lines_out) + extra
+
+
+def _edit_diag_404_py(text, old):
+    anchor = max((ln.strip() for ln in old.splitlines()), key=len, default="")
+    if len(anchor) < 4:
+        return ""
+    hit = text.find(anchor)
+    if hit < 0:
+        hit = text.lower().find(anchor.lower())
+    if hit < 0 and len(anchor) > 24:
+        hit = text.lower().find(anchor[:24].lower())
+    if hit < 0:
+        return ""
+    lno = text.count("\n", 0, hit) + 1
+    all_lines = text.splitlines()
+    lo = max(1, lno - 1)
+    hi = min(len(all_lines), lo + 5)
+    ctx = "\n".join(f"{k}: {all_lines[k - 1][:140]}" for k in range(lo, hi + 1))
+    return f"\nNearest anchor around L{lno}:\n{ctx}"
+
+
 def _apply_edit(text, old, new, replace_all=False, expected_count=None, path="<memory>"):
     if not isinstance(old, str) or not old:
         raise ValueError("old must be a non-empty string")
@@ -354,13 +433,13 @@ def _apply_edit(text, old, new, replace_all=False, expected_count=None, path="<m
         raise ValueError("new must be a string")
     count = text.count(old)
     if count == 0:
-        raise ValueError(f"Target string not found in {path}")
+        raise ValueError(f"Target string not found in {path}{_edit_diag_404_py(text, old)}")
     if expected_count is not None:
         if count != expected_count:
-            raise ValueError(f"Expected {expected_count} match(es) in {path}, found {count}")
+            raise ValueError(f"Expected {expected_count} match(es) in {path}, found {count}{_edit_diag_409_py(text, old)}")
         return text.replace(old, new), count
     if count > 1 and not replace_all:
-        raise ValueError(f"Found {count} matches in {path}; pass replace_all=True or include more context")
+        raise ValueError(f"Found {count} matches in {path}; pass replace_all=True or include more context{_edit_diag_409_py(text, old)}")
     return (text.replace(old, new), count) if replace_all else (text.replace(old, new, 1), 1)
 
 
@@ -1396,6 +1475,56 @@ def repo_map(path=".", glob_filter=None, limit_files=150, max_syms=12):
     return "\n".join(out)
 
 
+def trace_symbol(symbol, path=".", glob_filter=None, max_refs=100, max_defs=3, max_chars=50000):
+    """Find structural definition(s) AND all grouped @file callers/references of `symbol` in one call."""
+    if not symbol:
+        raise ValueError("symbol must be a non-empty string")
+    target = _resolve_path(path)
+    is_dir = os.path.isdir(target)
+    hits = grep(symbol, path=target, glob_filter=glob_filter, regex=False, max_results=max_refs + 120)
+    if not hits:
+        return f"// symbol not found: {symbol}"
+
+    wb_rx = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(symbol)}(?![A-Za-z0-9_])")
+    def_files = []
+    ref_items = []
+    for h in hits:
+        txt = h["text"]
+        if not wb_rx.search(txt):
+            continue
+        m_sym = _SYM_RX.match(txt)
+        if m_sym and m_sym.group("name") == symbol:
+            if h["file"] not in def_files:
+                def_files.append(h["file"])
+        elif len(ref_items) < max_refs:
+            ref_items.append(h)
+
+    parts = [f"=== DEF ({len(def_files)}) ==="]
+    if not def_files:
+        parts.append("(no definition found in scanned files)")
+    else:
+        for rel_d in def_files[:max_defs]:
+            full_d = os.path.join(target, rel_d.replace("/", os.sep)) if is_dir else target
+            body = read_symbol(full_d, [symbol], numbered=True)
+            if is_dir:
+                parts.append(f"# {rel_d}\n{body}")
+            else:
+                parts.append(body)
+        if len(def_files) > max_defs:
+            parts.append(f"... (+{len(def_files) - max_defs} more definition files)")
+
+    parts.append(f"\n=== REFS ({len(ref_items)}) ===")
+    if not ref_items:
+        parts.append("(no other references)")
+    else:
+        parts.append(GrepResults(ref_items).format(grouped=True))
+
+    res = "\n".join(parts)
+    if max_chars and len(res) > max_chars:
+        return res[:max_chars] + f"\n... [truncated {len(res) - max_chars} chars]"
+    return res
+
+
 def _eval_pick_path(cur, segs, pos=0):
     if pos >= len(segs):
         return cur
@@ -2013,7 +2142,7 @@ bg = BgManager()
 
 
 def build_toolkit(extra=None):
-    """Return the 42-tool standard dictionary exposed inside Code Mode py_exec builtins."""
+    """Return the 48-tool standard dictionary exposed inside Code Mode py_exec builtins."""
     tools = {
         "read": read,
         "read_many": read_many,
@@ -2038,6 +2167,7 @@ def build_toolkit(extra=None):
         "tree": tree,
         "find_symbols": find_symbols,
         "read_symbol": read_symbol,
+        "trace_symbol": trace_symbol,
         "repo_map": repo_map,
         "pick": pick,
         "compact": compact,
