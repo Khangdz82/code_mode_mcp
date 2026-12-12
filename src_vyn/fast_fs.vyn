@@ -2270,8 +2270,8 @@ fn _ff_edit_diag_404(src: str, old_s: str) -> str {
     unsafe { return _ff_edit_diag_404_raw(src as i64, str_len(src), old_s) }
 }
 
-// Zero-copy 1-pass AVX2 safe atomic edit directly from scratch `fbuf` (0 `before` heap copy unless `show_diff=true`!)
-fn ff_edit_sc(api: PxApi, sc: i64, full: str, old_s: str, new_s: str, replace_all: bool = false, expected_count: i64 = -1, show_diff: bool = false) -> (bool, str) {
+// Zero-copy 1-pass AVX2 safe atomic edit directly from scratch `fbuf` (0 `before` heap copy unless `show_diff` or `dry_run`!)
+fn ff_edit_sc(api: PxApi, sc: i64, full: str, old_s: str, new_s: str, replace_all: bool = false, expected_count: i64 = -1, show_diff: bool = false, dry_run: bool = false) -> (bool, str) {
     unsafe {
         (fbuf, fsz) := _ff_read_raw_into_sc(api, sc, full, 33554432)
         if fsz < 0 { return (false, f"Edit failed (cannot read): {full}") }
@@ -2286,10 +2286,16 @@ fn ff_edit_sc(api: PxApi, sc: i64, full: str, old_s: str, new_s: str, replace_al
         }
         if ec != 0 { return (false, f"Edit failed (invalid arguments): {full}") }
         mut before_diff := ""
-        if show_diff and fsz > 0 and fbuf != 0 {
+        if (show_diff or dry_run) and fsz > 0 and fbuf != 0 {
             mut bdb := db_new(fsz + 4)
             db_push_raw(mut bdb, fbuf, fsz)
             before_diff = db_take_str(move bdb)
+        }
+        if dry_run {
+            if str_eq(before_diff, after) { return (true, f"[dry_run] no changes in {full}") }
+            bn := path_basename(full)
+            d := diff_unified(before_diff, after, "a/" + bn, "b/" + bn, 3)
+            return (true, f"[dry_run] {repls} replacement(s) in {full}\n{d}")
         }
         if not ff_write_atomic_sc(api, sc, full, after) { return (false, f"Edit failed (atomic write error): {full}") }
         if show_diff {
@@ -2302,7 +2308,7 @@ fn ff_edit_sc(api: PxApi, sc: i64, full: str, old_s: str, new_s: str, replace_al
 }
 
 // Atomic all-or-nothing AVX2 multi-edit from JSON array `[{"old":"...","new":"...","replace_all":false,"expected_count":N}]`
-fn ff_multi_edit_sc(api: PxApi, sc: i64, full: str, edits_json: str, show_diff: bool = false) -> (bool, str) {
+fn ff_multi_edit_sc(api: PxApi, sc: i64, full: str, edits_json: str, show_diff: bool = false, dry_run: bool = false) -> (bool, str) {
     p0 := jx_skip_ws(edits_json, 0)
     if p0 >= str_len(edits_json) or str_byte(edits_json, p0) != 91 {
         return (false, f"multi_edit failed ('edits' must be a JSON array): {full}")
@@ -2340,6 +2346,12 @@ fn ff_multi_edit_sc(api: PxApi, sc: i64, full: str, edits_json: str, show_diff: 
         i += 1
     }
     svec_free(move items)
+    if dry_run {
+        if str_eq(before, cur_text) { return (true, f"[dry_run] no changes in {full}") }
+        bn := path_basename(full)
+        d := diff_unified(before, cur_text, "a/" + bn, "b/" + bn, 3)
+        return (true, f"[dry_run] {ic} edit(s), {total_repls} replacement(s) in {full}\n{d}")
+    }
     if not ff_write_atomic_sc(api, sc, full, cur_text) { return (false, f"multi_edit failed (atomic write error): {full}") }
     if show_diff {
         if str_eq(before, cur_text) { return (true, "") }

@@ -565,13 +565,63 @@ fn jx_utf8_len(s: str) -> i64 {
 }
 
 // UTF-8 safe head+tail middle truncation with optional zero-loss spillover handle (`out_id`)
+// Single-pass structural digest for spilled outputs: line count + up to 3 high-signal error line numbers!
+fn _jx_spill_digest(text: str) -> str {
+    n := str_len(text)
+    if n <= 0 { return "" }
+    mut total_lines := 1
+    mut err_cnt := 0
+    mut e1 := 0
+    mut e2 := 0
+    mut e3 := 0
+    mut pos := 0
+    mut lno := 1
+    while pos < n {
+        nl := str_find_byte(text, 10, pos)
+        le := if nl < 0 { n } else { nl }
+        if le > pos and err_cnt < 10000 {
+            ln := str_slice(text, pos, le)
+            is_err := str_find(ln, "error[", 0) >= 0
+                or str_find(ln, "ERROR", 0) >= 0
+                or str_find(ln, "FAIL", 0) >= 0
+                or str_find(ln, "Traceback", 0) >= 0
+                or str_find(ln, "Exception:", 0) >= 0
+                or str_find(ln, "AssertionError", 0) >= 0
+                or str_find(ln, "panic:", 0) >= 0
+                or str_find(ln, "fatal:", 0) >= 0
+            if is_err {
+                err_cnt += 1
+                if e1 == 0 { e1 = lno }
+                else if e2 == 0 { e2 = lno }
+                else if e3 == 0 { e3 = lno }
+            }
+        }
+        if nl < 0 { break }
+        total_lines += 1
+        lno += 1
+        pos = nl + 1
+    }
+    mut db := db_new(96)
+    db_push_i64(mut db, total_lines)
+    db_push_byte(mut db, 76) // 'L'
+    if err_cnt > 0 {
+        db_push_str(mut db, " | ")
+        db_push_i64(mut db, err_cnt)
+        db_push_str(mut db, " err@L")
+        db_push_i64(mut db, e1)
+        if e2 > 0 { db_push_str(mut db, ",L"); db_push_i64(mut db, e2) }
+        if e3 > 0 { db_push_str(mut db, ",L"); db_push_i64(mut db, e3) }
+    }
+    return db_take_str(move db)
+}
+
 fn jx_truncate_utf8_with_ref(text: str, max_chars: i64, out_id: str, out_path: str) -> str {
     if max_chars <= 0 { return text }
     total_chars := jx_utf8_len(text)
     if total_chars <= max_chars { return text }
 
     mut half := if max_chars > 256 {
-        (max_chars - (if str_len(out_id) > 0 { 96 } else { 48 })) / 2
+        (max_chars - (if str_len(out_id) > 0 { 128 } else { 48 })) / 2
     } else {
         max_chars / 2
     }
@@ -616,13 +666,19 @@ fn jx_truncate_utf8_with_ref(text: str, max_chars: i64, out_id: str, out_path: s
     head_s := str_slice(text, 0, head_end)
     tail_s := str_slice(text, tail_start, n)
     omitted := total_chars - jx_utf8_len(head_s) - jx_utf8_len(tail_s)
+    digest := if str_len(out_id) > 0 { _jx_spill_digest(text) } else { "" }
 
-    mut db := db_new(str_len(head_s) + str_len(tail_s) + 256)
+    mut db := db_new(str_len(head_s) + str_len(tail_s) + 320)
     db_push_str(mut db, head_s)
     db_push_str(mut db, "\n... [truncated ")
     db_push_i64(mut db, omitted)
     if str_len(out_id) > 0 {
-        db_push_str(mut db, " chars | full=")
+        db_push_str(mut db, " chars")
+        if str_len(digest) > 0 {
+            db_push_str(mut db, " | ")
+            db_push_str(mut db, digest)
+        }
+        db_push_str(mut db, " | full=")
         db_push_str(mut db, out_id)
         db_push_str(mut db, ": read_out")
         if str_len(out_path) > 0 {

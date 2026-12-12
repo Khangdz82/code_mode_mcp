@@ -127,7 +127,7 @@ def test_core_ops_and_sh():
         init = sess.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test"}})
         sinfo = init["result"]["serverInfo"]
         print("initialize:", sinfo, "| protocol:", init["result"]["protocolVersion"])
-        assert sinfo["version"] == "5.0.0-vyn", sinfo
+        assert sinfo["version"] == "5.1.0-vyn", sinfo
 
         tlist = sess.rpc("tools/list")["result"]["tools"]
         tools = [t["name"] for t in tlist]
@@ -136,7 +136,7 @@ def test_core_ops_and_sh():
         print(f"tools: {tools} | schema ~{schema_tok} tok | props={sorted(props)}")
         assert tools == ["exec"], tools
         assert props == {"ops", "sh", "vyn", "cwd", "timeout", "max_output", "stop_on_error", "reset"}, props
-        assert schema_tok <= 220, schema_tok
+        assert schema_tok <= 170, schema_tok
 
         # Cold pure-Vyn op latency
         t0 = time.perf_counter()
@@ -199,14 +199,41 @@ def test_core_ops_and_sh():
             assert "@deep.vyn:2-4 (function target_one)" in axr_txt, axr_txt
             assert "caller.vyn" in axr_txt and "FOUR" in axr_txt, axr_txt
 
-            # Zero-loss disk spillover & read_out recovery
-            big_lines = "\n".join(f"LINE_{i:04d}_" + ("x" * 40) for i in range(600))
-            sess.ops({"op": "create_file", "path": "big.txt", "content": big_lines}, cwd=tmp)
+            # Zero-loss disk spillover + Smart Error Digest + cm out recovery
+            lines_arr = [f"LINE_{i:04d}_" + ("x" * 40) for i in range(600)]
+            lines_arr[249] = "ERROR: build failed at widget.vyn:42"
+            lines_arr[479] = "AssertionError: expected 1 got 2"
+            sess.ops({"op": "create_file", "path": "big.txt", "content": "\n".join(lines_arr)}, cwd=tmp)
             r_big = sess.ops({"op": "read", "path": "big.txt"}, cwd=tmp, max_output=2000)
             t_big = r_big["result"]["content"][0]["text"]
-            assert r_big["result"]["isError"] is False and "full=out_1: read_out" in t_big, t_big
+            assert r_big["result"]["isError"] is False and "full=out_1: read_out" in t_big and "600L | 2 err@L250,L480" in t_big, t_big
             r_rec = sess.ops({"op": "read_out", "id": "out_1", "pattern": "LINE_0300_"}, cwd=tmp)
             assert r_rec["result"]["isError"] is False and "LINE_0300_" in r_rec["result"]["content"][0]["text"], r_rec
+            r_cmo = sess.sh("cm out out_1 widget.vyn", cwd=tmp)
+            assert r_cmo["result"]["isError"] is False and "widget.vyn:42" in r_cmo["result"]["content"][0]["text"], r_cmo
+
+            # Unified MemStore across ops ($mem.k) & sh (cm mem) + edit dry_run + on-demand help
+            r_dry = sess.ops({"op": "edit", "path": "a.txt", "old": "ONE", "new": "DRY_ONLY", "dry_run": True}, cwd=tmp)
+            assert r_dry["result"]["isError"] is False and "[dry_run]" in r_dry["result"]["content"][0]["text"] and "+DRY_ONLY" in r_dry["result"]["content"][0]["text"], r_dry
+            assert "DRY_ONLY" not in open(os.path.join(tmp, "a.txt"), "r", encoding="utf-8").read()
+
+            r_m1 = sess.ops({"op": "mem_set", "key": "target_file", "value": "a.txt"}, cwd=tmp)
+            assert r_m1["result"]["isError"] is False
+            r_m2 = sess.ops({"op": "read", "path": "$mem.target_file", "start_line": 1, "end_line": 1}, cwd=tmp)
+            assert r_m2["result"]["isError"] is False and "ONE" in r_m2["result"]["content"][0]["text"], r_m2
+            r_m3 = sess.sh("cm mem get target_file", cwd=tmp)
+            assert r_m3["result"]["isError"] is False and r_m3["result"]["content"][0]["text"].strip() == "a.txt", r_m3
+            r_m4 = sess.sh("cm mem set note hello from freehand", cwd=tmp)
+            assert r_m4["result"]["isError"] is False
+            r_m5 = sess.ops({"op": "mem_get", "key": "note"}, cwd=tmp)
+            assert r_m5["result"]["content"][0]["text"].strip() == "hello from freehand", r_m5
+            r_hp = sess.ops({"op": "help", "topic": "ops"}, cwd=tmp)
+            assert "47 native AVX2 ops" in r_hp["result"]["content"][0]["text"], r_hp
+            r_chp = sess.sh("cm help cm", cwd=tmp)
+            assert "24 in-process" in r_chp["result"]["content"][0]["text"], r_chp
+            sess.reset()
+            r_m6 = sess.ops({"op": "mem_list"}, cwd=tmp)
+            assert "(empty)" in r_m6["result"]["content"][0]["text"], r_m6
 
             # Freehand sh: 0-spawn in-process `cm` CLI + multiline UTF-8 shell + $CM_DIR
             r_cm1 = sess.sh("cm grep target_one .", cwd=tmp)
@@ -273,16 +300,20 @@ def test_v5_native_superpowers():
             assert r_sq_w["result"]["isError"] is False, tsq
             assert '"k":"alpha","v":42' in tsq and '"k":"beta","v":99' in tsq, tsq
 
-            # Read-only enforcement: INSERT without write:true MUST fail!
+            # Read-only enforcement: INSERT without write:true MUST fail! + cm sql in-process
             r_sq_ro = sess.ops({"op": "sqlite_query", "path": "test.db", "sql": "INSERT INTO kv(k, v) VALUES ('hack', 1)"}, cwd=tmp)
             assert r_sq_ro["result"]["isError"] is True, r_sq_ro
+            r_cmsql = sess.sh('cm sql test.db "SELECT k, v FROM kv ORDER BY id"', cwd=tmp)
+            assert r_cmsql["result"]["isError"] is False and '"k":"alpha"' in r_cmsql["result"]["content"][0]["text"], r_cmsql
 
-            # 3. Native RFC-4180 CSV -> JSON
+            # 3. Native RFC-4180 CSV -> JSON + cm csv in-process
             csv_f = os.path.join(tmp, "data.csv")
             open(csv_f, "w", encoding="utf-8").write('name,note,score\n"Alice","hi, world",95\nBob,ok,88\n')
             r_csv = sess.ops({"op": "read_csv", "path": "data.csv"}, cwd=tmp)
             t_csv = r_csv["result"]["content"][0]["text"]
             assert r_csv["result"]["isError"] is False and '"name":"Alice"' in t_csv and '"note":"hi, world"' in t_csv, t_csv
+            r_cmcsv = sess.sh("cm csv data.csv 10", cwd=tmp)
+            assert r_cmcsv["result"]["isError"] is False and '"name":"Bob"' in r_cmcsv["result"]["content"][0]["text"], r_cmcsv
 
             # 4. which, env, port_open, cm port
             with socket.socket() as s_unused:
@@ -486,7 +517,9 @@ def test_mcp_hub_and_parallel():
             pid_a_after = json.loads(r_after["result"]["content"][0]["text"])["pid"]
             assert pid_a_before == pid_a_after, (pid_a_before, pid_a_after)
 
-            # Error propagation + signature hint
+            # Error propagation + signature hint + unified `cm mcp` in-process from `sh`!
+            r_cmm = sess.sh("cm mcp call mock-a/add_numbers '{\"a\":20,\"b\":22}'")
+            assert r_cmm["result"]["isError"] is False and '"sum":42' in r_cmm["result"]["content"][0]["text"].replace(" ", ""), r_cmm
             r_fail = sess.ops({"op": "mcp_call", "target": "mock-a/fail_tool", "arguments": {}})
             assert r_fail["result"]["isError"] is True and "boom from upstream" in r_fail["result"]["content"][0]["text"]
         finally:

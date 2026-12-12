@@ -137,10 +137,10 @@ fn _cm_rpc_err(raw_id: str, code: i64, msg: str) -> str {
     return db_take_str(move db)
 }
 
-// Single unified Freehand x Pure Vyn tool (`exec`, ~135 tokens total!).
+// Single unified Code Mode x Freehand tool (`exec`, ~115 tokens total!).
 fn _cm_tools_list_json(hub: HbHub) -> str {
     summary := _cm_upstream_summary(hub)
-    desc := "100% Pure Vyn AVX2 runtime (0 Python). Pass one of: `ops` (42 native 4-core AVX2 ops: FS/grep/AST/HW SHA-256/SQLite/CSV/HTTP/bg/snippets/mcp_parallel), `sh` (shell + 18 in-process `cm` CLI cmds + `$CM_DIR`), or `vyn` (native x64 Vyn script via `vync run`). max_output<=1M + disk spillover. " + summary
+    desc := "Unified Code Mode x Freehand Pure Vyn runtime. Pass one: `ops` (47 native AVX2 ops + MCP), `sh` (shell + 24 in-process `cm` cmds), `vyn` (x64 Vyn), or `reset:true`. Shared `$CM_DIR`/MemStore; max_output<=1M + error-digest spillover. Call `{op:'help'}` or `cm help` for details. " + summary
 
     mut db := db_new(1024)
     db_push_str(mut db, "{\"tools\":[{\"name\":\"exec\",\"description\":\"")
@@ -165,9 +165,9 @@ fn _cm_prewarm_mcp(mut hub: HbHub, selector: str) {
     }
 }
 
-// Direct 0-spawn in-process fast-path for simple `cm <subcmd> ...` calls (~1ms vs 32ms cmd.exe!).
-// Falls back to real shell whenever pipes/redirects/chaining/env-vars/newlines are present.
-fn _cm_try_fast_cm(api: PxApi, cwd: str, cmd: str) -> (bool, bool, str) {
+// Direct 0-spawn in-process fast-path for all 24 `cm <subcmd> ...` calls (~0.2ms vs 32ms cmd.exe!).
+// Supports both double-quoted and single-quoted args; falls back to real shell on pipes/redirects/chaining/env-vars/newlines.
+fn _cm_try_fast_cm(api: PxApi, mut hub: HbHub, ostore: OutStore, mut bg: BgStore, mut mem: MemStore, cwd: str, cmd: str, to_s: i64) -> (bool, bool, str) {
     n := str_len(cmd)
     mut i := 0
     while i < n and (str_byte(cmd, i) == 32 or str_byte(cmd, i) == 9) { i += 1 }
@@ -175,49 +175,148 @@ fn _cm_try_fast_cm(api: PxApi, cwd: str, cmd: str) -> (bool, bool, str) {
     if str_byte(cmd, i) != 99 or str_byte(cmd, i + 1) != 109 { return (false, true, "") }
     if i + 2 < n and str_byte(cmd, i + 2) != 32 and str_byte(cmd, i + 2) != 9 { return (false, true, "") }
 
-    // Bail out to full shell if any shell metacharacter appears outside double quotes
+    // Bail out to full shell if any shell metacharacter appears outside quotes
     mut k := i + 2
-    mut in_q := false
+    mut qchar := 0
     while k < n {
         b := str_byte(cmd, k)
         if b == 10 or b == 13 or b == 37 { return (false, true, "") } // \n, \r, %ENV%
-        if b == 34 { in_q = not in_q; k += 1; continue }
-        if not in_q {
+        if qchar == 0 {
+            if b == 34 or b == 39 { qchar = b; k += 1; continue }
             if b == 124 or b == 62 or b == 60 or b == 38 or b == 59 or b == 94 or b == 96 or b == 36 {
                 return (false, true, "")
             }
+        } else if b == qchar {
+            qchar = 0
         }
         k += 1
     }
-    if in_q { return (false, true, "") }
+    if qchar != 0 { return (false, true, "") }
 
-    // Parse argv cleanly (supporting double-quoted arguments)
+    // Parse argv cleanly (supporting `"..."` and `'...'` arguments)
     mut argv := svec_new(8, 256)
     mut p := i + 2
     while p < n {
         while p < n and (str_byte(cmd, p) == 32 or str_byte(cmd, p) == 9) { p += 1 }
         if p >= n { break }
         mut tok := db_new(64)
-        mut q := false
+        mut qc := 0
         while p < n {
             b := str_byte(cmd, p)
-            if b == 34 { q = not q; p += 1; continue }
-            if not q and (b == 32 or b == 9) { break }
+            if qc == 0 {
+                if b == 34 or b == 39 { qc = b; p += 1; continue }
+                if b == 32 or b == 9 { break }
+            } else if b == qc {
+                qc = 0; p += 1; continue
+            }
             db_push_byte(mut tok, b)
             p += 1
         }
         svec_push(mut argv, db_take_str(move tok))
     }
+
+    argc := svec_len(argv)
+    if argc >= 1 {
+        sub := svec_get(argv, 0)
+        if str_eq(sub, "help") {
+            top := if argc >= 2 { svec_get(argv, 1) } else { "" }
+            svec_free(move argv)
+            return (true, true, nx_help_text(top))
+        }
+        if str_eq(sub, "mem") {
+            mut ok_m := true
+            mut out_m := ""
+            if argc < 2 or str_eq(svec_get(argv, 1), "ls") or str_eq(svec_get(argv, 1), "list") {
+                out_m = mem_store_list(mem)
+            } else {
+                act := svec_get(argv, 1)
+                if str_eq(act, "get") {
+                    if argc < 3 { ok_m = false; out_m = "Usage: cm mem get <key>" }
+                    else { (o1, v1) := mem_store_get(mem, svec_get(argv, 2)); ok_m = o1; out_m = v1 }
+                } else if str_eq(act, "set") {
+                    if argc < 4 { ok_m = false; out_m = "Usage: cm mem set <key> <value...>" }
+                    else {
+                        mut vdb := db_new(128)
+                        mut vi := 3
+                        while vi < argc {
+                            if vi > 3 { db_push_byte(mut vdb, 32) }
+                            db_push_str(mut vdb, svec_get(argv, vi))
+                            vi += 1
+                        }
+                        (o2, v2) := mem_store_set(mut mem, svec_get(argv, 2), db_take_str(move vdb))
+                        ok_m = o2; out_m = v2
+                    }
+                } else if str_eq(act, "del") or str_eq(act, "rm") {
+                    dk := if argc >= 3 { svec_get(argv, 2) } else { "" }
+                    (o3, v3) := mem_store_del(mut mem, dk)
+                    ok_m = o3; out_m = v3
+                } else if str_eq(act, "clear") {
+                    (o4, v4) := mem_store_del(mut mem, "all")
+                    ok_m = o4; out_m = v4
+                } else {
+                    (o5, v5) := mem_store_get(mem, act)
+                    ok_m = o5; out_m = v5
+                }
+            }
+            svec_free(move argv)
+            return (true, ok_m, if str_len(out_m) > 0 { out_m } else { "(no output)" })
+        }
+        if str_eq(sub, "out") {
+            oid := if argc >= 2 { svec_get(argv, 1) } else { "list" }
+            pat := if argc >= 3 { svec_get(argv, 2) } else { "" }
+            mut qdb := db_new(192)
+            db_push_byte(mut qdb, 123)
+            jx_kv_str(mut qdb, "op", "read_out")
+            jx_kv_str(mut qdb, "id", oid)
+            if str_len(pat) > 0 { jx_kv_str(mut qdb, "pattern", pat) }
+            db_push_byte(mut qdb, 125)
+            svec_free(move argv)
+            nx_o := nx_exec(mut hub, ostore, mut bg, mut mem, cwd, db_take_str(move qdb), 128000, to_s, false)
+            return (true, nx_o.ok_all, if str_len(nx_o.text) > 0 { nx_o.text } else { "(no output)" })
+        }
+        if str_eq(sub, "mcp") {
+            if argc < 2 {
+                svec_free(move argv)
+                return (true, true, nx_help_text("mcp"))
+            }
+            mact := svec_get(argv, 1)
+            mut mdb := db_new(256)
+            db_push_byte(mut mdb, 123)
+            if str_eq(mact, "servers") {
+                jx_kv_str(mut mdb, "op", "mcp_servers")
+            } else if str_eq(mact, "search") {
+                jx_kv_str(mut mdb, "op", "mcp_search")
+                if argc >= 3 { jx_kv_str(mut mdb, "query", svec_get(argv, 2)) }
+            } else if str_eq(mact, "stubs") {
+                jx_kv_str(mut mdb, "op", "mcp_stubs")
+                if argc >= 3 { jx_kv_str(mut mdb, "server", svec_get(argv, 2)) }
+            } else if str_eq(mact, "describe") {
+                jx_kv_str(mut mdb, "op", "mcp_describe")
+                if argc >= 3 { jx_kv_str(mut mdb, "target", svec_get(argv, 2)) }
+            } else if str_eq(mact, "call") {
+                jx_kv_str(mut mdb, "op", "mcp_call")
+                if argc >= 3 { jx_kv_str(mut mdb, "target", svec_get(argv, 2)) }
+                if argc >= 4 { jx_kv_raw(mut mdb, "arguments", svec_get(argv, 3)) }
+            } else if str_eq(mact, "reload") {
+                jx_kv_str(mut mdb, "op", "mcp_reload")
+            } else {
+                svec_free(move argv)
+                db_free(move mdb)
+                return (true, false, f"Unknown `cm mcp` action '{mact}'. Use: servers|search|stubs|describe|call|reload")
+            }
+            db_push_byte(mut mdb, 125)
+            svec_free(move argv)
+            nx_m := nx_exec(mut hub, ostore, mut bg, mut mem, cwd, db_take_str(move mdb), 128000, to_s, false)
+            return (true, nx_m.ok_all, if str_len(nx_m.text) > 0 { nx_m.text } else { "(no output)" })
+        }
+    }
+
     (ok_c, out_c) := cl_eval_cm_argv(api, cwd, argv)
     svec_free(move argv)
     return (true, ok_c, if str_len(out_c) > 0 { out_c } else { "(no output)" })
 }
 
-fn _cm_run_raw_sh(api: PxApi, cmd: str, cwd: str, to_s: i64, check_rc: bool, sess_dir: str, req_no: i64) -> (bool, str) {
-    (handled, ok_cm, out_cm) := _cm_try_fast_cm(api, cwd, cmd)
-    if handled {
-        return (if check_rc { ok_cm } else { true }, out_cm)
-    }
+fn _cm_run_raw_sh(cmd: str, cwd: str, to_s: i64, check_rc: bool, sess_dir: str, req_no: i64) -> (bool, str) {
 
     // Windows cmd.exe /c cannot execute raw multiline strings directly -> materialize UTF-8 `@echo off` .cmd script in `$CM_DIR`!
     mut eff_cmd := cmd
@@ -372,6 +471,7 @@ fn main() -> i32 {
     mut hub := hb_new(api, self_exe, "")
     hb_reload(mut hub)
     mut bg := bg_store_new()
+    mut mem := mem_store_new()
 
     prewarm_mcp := px_env_get(api, "CODE_MODE_PREWARM_MCP")
     if str_len(prewarm_mcp) > 0 {
@@ -408,11 +508,11 @@ fn main() -> i32 {
         if str_eq(method, "initialize") {
             req_proto := jx_obj_get_str(params, "protocolVersion")
             proto := if str_len(req_proto) > 0 { req_proto } else { "2025-06-18" }
-            instr := "Single tool `exec` (100% Pure Vyn AVX2, 0 Python): pass `ops` (42 native ops), `sh` (shell + 18 in-process `cm` cmds + `$CM_DIR`), or `vyn` (native x64 Vyn script). Default max_output=128k (<=1M) + disk spillover. " + _cm_upstream_summary(hub)
+            instr := "Single tool `exec` (Code Mode x Freehand Pure Vyn): `ops` (47 native ops + MCP), `sh` (shell + 24 in-process `cm` cmds), `vyn` (x64 Vyn), `reset:true`. Shared `$CM_DIR`/MemStore; max_output<=1M + spill digest. " + _cm_upstream_summary(hub)
             mut rdb := db_new(1024)
             db_push_str(mut rdb, "{\"protocolVersion\":\"")
             jx_push_escaped(mut rdb, proto)
-            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"5.0.0-vyn\"},\"instructions\":\"")
+            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"5.1.0-vyn\"},\"instructions\":\"")
             jx_push_escaped(mut rdb, instr)
             db_push_str(mut rdb, "\"}")
             px_stdout_write_line(api, _cm_rpc_ok(raw_id, db_take_str(move rdb)))
@@ -461,6 +561,7 @@ fn main() -> i32 {
                 do_reset := jx_obj_get_bool(targs, "reset", false)
                 if do_reset {
                     _ := bg_kill_str(api, mut bg, "all")
+                    mem_store_clear(mut mem)
                 }
                 sh_cmd := jx_obj_get_str(targs, "sh")
                 vyn_code := jx_obj_get_str(targs, "vyn")
@@ -476,11 +577,11 @@ fn main() -> i32 {
                 if mode_cnt > 1 {
                     ok_res = false; txt_res = "Specify only ONE mode per call ('ops', 'sh', or 'vyn')."
                 } else if has_ops {
-                    nx := nx_exec(mut hub, ostore, mut bg, last_cwd, ops_raw, max_out, to_s, stop_err)
+                    nx := nx_exec(mut hub, ostore, mut bg, mut mem, last_cwd, ops_raw, max_out, to_s, stop_err)
                     ok_res = nx.ok_all; txt_res = nx.text
                 } else if has_sh {
                     chk_rc := stop_err or jx_obj_get_bool(targs, "check", false)
-                    (fast_hit, ok_cm, out_cm) := _cm_try_fast_cm(api, last_cwd, sh_cmd)
+                    (fast_hit, ok_cm, out_cm) := _cm_try_fast_cm(api, mut hub, ostore, mut bg, mut mem, last_cwd, sh_cmd, to_s)
                     if fast_hit {
                         ok_res = if chk_rc { ok_cm } else { true }
                         txt_res = out_cm
@@ -489,7 +590,7 @@ fn main() -> i32 {
                             sess_dir = _cm_ensure_sess_dir(api, self_exe, base_dir, sess_dir)
                             ostore.dir = sess_dir
                         }
-                        (ok_sh, out_sh) := _cm_run_raw_sh(api, sh_cmd, last_cwd, to_s, chk_rc, sess_dir, req_count)
+                        (ok_sh, out_sh) := _cm_run_raw_sh(sh_cmd, last_cwd, to_s, chk_rc, sess_dir, req_count)
                         ok_res = ok_sh; txt_res = out_sh
                     }
                 } else if has_vyn {
@@ -501,14 +602,14 @@ fn main() -> i32 {
                     (ok_v, out_v) := _cm_run_vyn(api, vync_exe, vyn_code, last_cwd, to_s, sess_dir, req_count)
                     ok_res = ok_v; txt_res = out_v
                 } else if do_reset {
-                    ok_res = true; txt_res = "Session reset (bg jobs cleared; cwd & warm MCPs kept)."
+                    ok_res = true; txt_res = "Session reset (MemStore & bg jobs cleared; cwd & warm MCPs kept)."
                 } else {
                     ok_res = false; txt_res = "Missing mode: pass 'ops', 'sh', 'vyn', or 'reset': true."
                 }
             } else if str_eq(tname, "ax_exec") {
                 // Hidden backward-compat alias (zero tokens in tools/list)
                 ops_raw := jx_obj_get_raw(targs, "ops")
-                nx := nx_exec(mut hub, ostore, mut bg, last_cwd, ops_raw, max_out, to_s, stop_err)
+                nx := nx_exec(mut hub, ostore, mut bg, mut mem, last_cwd, ops_raw, max_out, to_s, stop_err)
                 ok_res = nx.ok_all; txt_res = nx.text
             } else {
                 ok_res = false; txt_res = f"Unknown tool '{tname}'. Use 'exec'."
@@ -527,6 +628,7 @@ fn main() -> i32 {
         }
     }
 
+    mem_store_free(move mem)
     bg_store_free(api, move bg)
     out_store_free(move ostore)
     db_free(move line_buf)

@@ -1,6 +1,6 @@
 # Generated automatically by Vyn Package Manager (vynpm v1.2.5)
 lock-version = 1
 package = "code-mode-antigravity"
-version = "5.0.0"
+version = "5.1.0"
 entry = "src_vyn/main.vyn"
-content-fnv64 = "69c4d57a48ddf8e0"
+content-fnv64 = "832c28adcd819d40"

@@ -1,5 +1,5 @@
 {
   "name": "code-mode",
-  "version": "5.0.0",
-  "description": "Code Mode v5.0 (100% Pure Vyn Standalone AVX2): 0 Python, 0 DLL, 0 TCP bridge. Single unified `exec` tool (~135 tok schema) with 42 native ops (HW SHA-256, SQLite, CSV, HTTP, bg, snippets, mcp_parallel), 18 in-process `cm` CLI commands, native x64 `vyn` mode, 128k..1M disk spillover, and resource meter."
+  "version": "5.1.0",
+  "description": "Code Mode x Freehand v5.1 (100% Pure Vyn Standalone AVX2): 1 tool `exec` (~135 tok schema), 47 native ops, 24 in-process `cm` cmds (FS/MCP/SQLite/CSV/Mem/Out), native x64 `vyn`, unified MemStore + $CM_DIR, 128k..1M smart error-digest spillover, and resource meter."
 }

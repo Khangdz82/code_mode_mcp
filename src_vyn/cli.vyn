@@ -157,7 +157,7 @@ fn cl_run_cli(api: PxApi, self_exe: str, base_dir: str) -> i32 {
     }
 
     if show_help {
-        println("Code Mode Antigravity v5.0.0 (100% Pure Vyn Standalone @shield MCP Host)")
+        println("Code Mode x Freehand v5.1.0 (100% Pure Vyn Standalone @shield MCP Host)")
         println("Usage:")
         println("  code-mode.exe                    Start MCP stdio JSON-RPC 2.0 server")
         println("  code-mode.exe --preview          Dry-run preview (MCP snippet, configs, upstreams)")
@@ -413,7 +413,7 @@ fn _cl_cm_parse_i64(s: str, def_v: i64) -> i64 {
 fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
     argc := svec_len(argv)
     if argc < 1 {
-        return (true, "cm (Code Mode v5.0 Pure Vyn AVX2 CLI): grep|count|glob|trace|sym|map|syms|read|head|tail|stat|wc|ls|tree|diff|edit|hash|port\n  cm grep|count [-i] [-F] [-l] [--flat] <pattern> [path]\n  cm glob <pattern> [path]  |  cm ls [path]  |  cm tree [path] [depth]\n  cm trace <symbol> [path]  |  cm sym <file> <sym1> [sym2...]  |  cm map [path] [limit]\n  cm read <file> [ranges_csv]  |  cm head/tail <file> [n]  |  cm wc/stat/hash <path>\n  cm diff <a> <b>  |  cm edit <file> <old> <new>  |  cm port <host> <port>")
+        return (true, "cm (Code Mode x Freehand v5.1 Pure Vyn AVX2 CLI — 24 cmds):\n  FS/Search: grep|count|glob|trace|sym|map|syms|read|head|tail|stat|wc|ls|tree|diff|edit|hash|port\n  Data/State/MCP: sql <db> <q> [--write] | csv <file> [limit] | mem [ls|get|set|del|clear] | out [list|last|id] [pat] | mcp <servers|search|stubs|describe|call> | help [topic]")
     }
     sub := svec_get(argv, 0)
     sc := wf_main_scratch(api)
@@ -569,12 +569,20 @@ fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
     }
 
     if str_eq(sub, "edit") {
-        if argc < 4 { return (false, "Usage: cm edit <file> <old> <new> [--all]") }
+        if argc < 4 { return (false, "Usage: cm edit <file> <old> <new> [--all] [--dry-run]") }
         full := _cl_cm_resolve(cwd, svec_get(argv, 1))
         old_s := svec_get(argv, 2)
         new_s := svec_get(argv, 3)
-        ra := argc >= 5 and str_eq(svec_get(argv, 4), "--all")
-        return ff_edit_sc(api, sc, full, old_s, new_s, ra, -1, false)
+        mut ra := false
+        mut dr := false
+        mut ei := 4
+        while ei < argc {
+            fl := svec_get(argv, ei)
+            if str_eq(fl, "--all") { ra = true }
+            else if str_eq(fl, "--dry-run") { dr = true }
+            ei += 1
+        }
+        return ff_edit_sc(api, sc, full, old_s, new_s, ra, -1, false, dr)
     }
 
     if str_eq(sub, "hash") {
@@ -587,6 +595,20 @@ fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
         pno := _cl_cm_parse_i64(svec_get(argv, 2), 0)
         if pno <= 0 or pno > 65535 { return (false, "Invalid port (1..65535)") }
         return (true, if ff_port_open(svec_get(argv, 1), pno) { "open" } else { "closed" })
+    }
+
+    if str_eq(sub, "sql") {
+        if argc < 3 { return (false, "Usage: cm sql <db> <sql> [--write]") }
+        dbp := _cl_cm_resolve(cwd, svec_get(argv, 1))
+        sql_s := svec_get(argv, 2)
+        wo := argc >= 4 and str_eq(svec_get(argv, 3), "--write")
+        return ff_sqlite_query_sc(dbp, sql_s, "", wo, 500)
+    }
+
+    if str_eq(sub, "csv") {
+        if argc < 2 { return (false, "Usage: cm csv <file> [limit]") }
+        lim := if argc >= 3 { _cl_cm_parse_i64(svec_get(argv, 2), 500) } else { 500 }
+        return ff_read_csv_json_sc(api, sc, _cl_cm_resolve(cwd, svec_get(argv, 1)), 44, lim)
     }
 
     return (false, f"Unknown cm subcommand '{sub}'. Run `cm` with no args for help.")
