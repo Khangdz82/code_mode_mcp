@@ -10,6 +10,7 @@ use std::shutil
 use std::agent_toolkit
 use src_vyn::jsonx
 use src_vyn::proc
+use src_vyn::par_pool
 use src_vyn::hub
 use src_vyn::cli
 use src_vyn::native_exec
@@ -82,8 +83,37 @@ fn _cm_text_result(text: str, is_error: bool, max_chars: i64 = 128000) -> str {
     return db_take_str(move db)
 }
 
-// Zero-loss Disk+RAM spillover + passive 1-line Freehand Resource Meter.
+fn _cm_empty_bridge() -> HbBridge {
+    return HbBridge(
+        ln = TcpListener(fd = -1, port = 0, api = NetApi(lib = 0, is_win = true, fn_socket = 0, fn_bind = 0, fn_listen = 0, fn_accept = 0, fn_connect = 0, fn_send = 0, fn_recv = 0, fn_sendto = 0, fn_recvfrom = 0, fn_setsockopt = 0, fn_close = 0, fn_gethostbyname = 0)),
+        port = 0, token = "",
+        client_fds = ibuf_new(2), rb_ptrs = ibuf_new(2), rb_lens = ibuf_new(2), rb_caps = ibuf_new(2)
+    )
+}
+
+fn _cm_ensure_sess_dir(api: PxApi, self_exe: str, base_dir: str, cur_dir: str) -> str {
+    if str_len(cur_dir) > 0 { return cur_dir }
+    tmp_env := px_env_get(api, "TEMP")
+    tmp_root := if str_len(tmp_env) > 0 and fs_is_dir(tmp_env) { tmp_env } else { base_dir }
+    sdir := path_join(tmp_root, f"cm_sess_{clock_ns()}")
+    sbin := path_join(sdir, "bin")
+    _ := shutil_mkdir_all(sbin)
+    _ := fs_write_text(path_join(sbin, "cm.cmd"), f"@echo off\r\n\"{self_exe}\" --cm %*\r\n")
+    px_env_set(api, "CM_DIR", sdir, true)
+    old_path := px_env_get(api, "PATH")
+    if str_len(old_path) > 0 {
+        px_env_set(api, "PATH", f"{sbin};{old_path}", true)
+    } else {
+        px_env_set(api, "PATH", sbin, true)
+    }
+    return sdir
+}
+
 fn _cm_text_result_metered(
+    api: PxApi,
+    self_exe: str,
+    base_dir: str,
+    mut sess_dir: str,
     mut ostore: OutStore,
     text: str,
     is_error: bool,
@@ -92,10 +122,14 @@ fn _cm_text_result_metered(
     req_no: i64,
     el_us: i64,
     prev_sess_chars: i64
-) -> (str, i64) {
+) -> (str, i64, str) {
     mut capped := text
     mut spill_id := ""
     if max_chars > 0 and jx_utf8_len(text) > max_chars {
+        if str_len(sess_dir) == 0 {
+            sess_dir = _cm_ensure_sess_dir(api, self_exe, base_dir, sess_dir)
+            ostore.dir = sess_dir
+        }
         (oid, fpath) := out_store_put_file(mut ostore, text)
         spill_id = oid
         capped = jx_truncate_utf8_with_ref(text, max_chars, oid, fpath)
@@ -125,7 +159,7 @@ fn _cm_text_result_metered(
     jx_push_escaped(mut db, final_body)
     db_push_str(mut db, "\"}],\"isError\":")
     db_push_str(mut db, if is_error { "true}" } else { "false}" })
-    return (db_take_str(move db), new_sess)
+    return (db_take_str(move db), new_sess, sess_dir)
 }
 
 fn _cm_rpc_ok(raw_id: str, result_raw: str) -> str {
@@ -273,6 +307,7 @@ fn _cm_run_py_worker(
         return (false, "Failed to send code to the Python worker.")
     }
 
+    px_timer_1ms(true)
     t_deadline := clock_ns() + to_s * 1000000000
     mut got_line := false
     mut timed_out := false
@@ -312,6 +347,7 @@ fn _cm_run_py_worker(
             if hb_bridge_step(mut hub, mut br, 1) > 0 { spin = 0 }
         }
     }
+    px_timer_1ms(false)
 
     if got_line {
         return _cm_extract_worker_text(db_to_str(w_line))
@@ -455,29 +491,23 @@ fn main() -> i32 {
         return cl_run_cli(api, self_exe, base_dir)
     }
 
-    // MCP stdio server mode + Freehand self-managed session workspace (`$CM_DIR`) & `cm` CLI on PATH
-    px_timer_1ms(true)
-    tmp_env := px_env_get(api, "TEMP")
-    tmp_root := if str_len(tmp_env) > 0 and fs_is_dir(tmp_env) { tmp_env } else { base_dir }
-    sess_dir := path_join(tmp_root, f"cm_sess_{clock_ns()}")
-    sess_bin := path_join(sess_dir, "bin")
-    _ := shutil_mkdir_all(sess_bin)
-    _ := fs_write_text(path_join(sess_bin, "cm.cmd"), f"@echo off\r\n\"{self_exe}\" --cm %*\r\n")
-    px_env_set(api, "CM_DIR", sess_dir, true)
-    old_path := px_env_get(api, "PATH")
-    if str_len(old_path) > 0 {
-        px_env_set(api, "PATH", f"{sess_bin};{old_path}", true)
-    } else {
-        px_env_set(api, "PATH", sess_bin, true)
-    }
-
-    python_exe := _cm_find_python(api)
+    // Ultra-lean MCP stdio server mode: 0 Winsock/TCP socket, 0 disk I/O, 0 1ms timer wakeups at idle!
+    mut sess_dir := ""
+    mut python_exe := ""
     mut last_cwd := sys_cwd()
     mut hub := hb_new(api, self_exe, path_join(base_dir, "server.py"))
     hb_reload(mut hub)
-    mut br := hb_bridge_start(api) or HbBridge(ln = TcpListener(fd = -1, port = 0, api = NetApi(lib = 0, is_win = true, fn_socket = 0, fn_bind = 0, fn_listen = 0, fn_accept = 0, fn_connect = 0, fn_send = 0, fn_recv = 0, fn_sendto = 0, fn_recvfrom = 0, fn_setsockopt = 0, fn_close = 0, fn_gethostbyname = 0)), port = 0, token = "", client_fds = ibuf_new(2), rb_ptrs = ibuf_new(2), rb_lens = ibuf_new(2), rb_caps = ibuf_new(2))
+    mut br := _cm_empty_bridge()
+    mut br_started := false
+    mut worker := px_proc_empty()
 
-    mut worker := if str_eq(px_env_get(api, "CODE_MODE_PREWARM_PY"), "1") { _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br) } else { px_proc_empty() }
+    if str_eq(px_env_get(api, "CODE_MODE_PREWARM_PY"), "1") {
+        sess_dir = _cm_ensure_sess_dir(api, self_exe, base_dir, sess_dir)
+        br = hb_bridge_start(api) or _cm_empty_bridge()
+        br_started = true
+        python_exe = _cm_find_python(api)
+        worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
+    }
 
     prewarm_mcp := px_env_get(api, "CODE_MODE_PREWARM_MCP")
     if str_len(prewarm_mcp) > 0 {
@@ -485,9 +515,9 @@ fn main() -> i32 {
     }
 
     meter_on := not str_eq(px_env_get(api, "CODE_MODE_NO_METER"), "1")
-    mut st_buf := db_new(65536)
-    mut line_buf := db_new(65536)
-    mut w_line := db_new(65536)
+    mut st_buf := db_new(4096)
+    mut line_buf := db_new(4096)
+    mut w_line := db_new(4096)
     mut ostore := out_store_new_in(sess_dir)
     mut py_req_seq := 0
     mut req_count := 0
@@ -546,8 +576,8 @@ fn main() -> i32 {
             req_cwd := jx_obj_get_str(targs, "cwd")
             if str_len(req_cwd) > 0 and not fs_is_dir(req_cwd) {
                 el_us := (clock_ns() - t_req0) / 1000
-                (r_j, ns) := _cm_text_result_metered(mut ostore, f"Directory does not exist: {req_cwd}", true, 128000, meter_on, req_count, el_us, sess_chars)
-                sess_chars = ns
+                (r_j, ns, sd_n) := _cm_text_result_metered(api, self_exe, base_dir, mut sess_dir, mut ostore, f"Directory does not exist: {req_cwd}", true, 128000, meter_on, req_count, el_us, sess_chars)
+                sess_chars = ns; sess_dir = sd_n
                 px_stdout_write_line(api, _cm_rpc_ok(raw_id, r_j))
                 continue
             }
@@ -585,9 +615,28 @@ fn main() -> i32 {
                     ok_res = false; txt_res = "Specify only ONE mode per call ('sh', 'py', or 'ops')."
                 } else if has_sh {
                     chk_rc := stop_err or jx_obj_get_bool(targs, "check", false)
-                    (ok_sh, out_sh) := _cm_run_raw_sh(api, sh_cmd, last_cwd, to_s, chk_rc, sess_dir, req_count)
-                    ok_res = ok_sh; txt_res = out_sh
+                    (fast_hit, ok_cm, out_cm) := _cm_try_fast_cm(api, last_cwd, sh_cmd)
+                    if fast_hit {
+                        ok_res = if chk_rc { ok_cm } else { true }
+                        txt_res = out_cm
+                    } else {
+                        if str_len(sess_dir) == 0 {
+                            sess_dir = _cm_ensure_sess_dir(api, self_exe, base_dir, sess_dir)
+                            ostore.dir = sess_dir
+                        }
+                        (ok_sh, out_sh) := _cm_run_raw_sh(api, sh_cmd, last_cwd, to_s, chk_rc, sess_dir, req_count)
+                        ok_res = ok_sh; txt_res = out_sh
+                    }
                 } else if has_py {
+                    if str_len(sess_dir) == 0 {
+                        sess_dir = _cm_ensure_sess_dir(api, self_exe, base_dir, sess_dir)
+                        ostore.dir = sess_dir
+                    }
+                    if not br_started {
+                        br = hb_bridge_start(api) or _cm_empty_bridge()
+                        br_started = true
+                    }
+                    if str_len(python_exe) == 0 { python_exe = _cm_find_python(api) }
                     py_req_seq += 1
                     (ok_py, out_py) := _cm_run_py_worker(api, mut hub, mut br, mut worker, mut w_line, python_exe, worker_py, base_dir, last_cwd, req_cwd, py_code, to_s, py_req_seq)
                     ok_res = ok_py; txt_res = out_py
@@ -612,6 +661,15 @@ fn main() -> i32 {
                 if jx_skip_ws(code, 0) >= str_len(code) {
                     ok_res = false; txt_res = "Missing required parameter 'code'."
                 } else {
+                    if str_len(sess_dir) == 0 {
+                        sess_dir = _cm_ensure_sess_dir(api, self_exe, base_dir, sess_dir)
+                        ostore.dir = sess_dir
+                    }
+                    if not br_started {
+                        br = hb_bridge_start(api) or _cm_empty_bridge()
+                        br_started = true
+                    }
+                    if str_len(python_exe) == 0 { python_exe = _cm_find_python(api) }
                     py_req_seq += 1
                     (ok_py, out_py) := _cm_run_py_worker(api, mut hub, mut br, mut worker, mut w_line, python_exe, worker_py, base_dir, last_cwd, req_cwd, code, to_s, py_req_seq)
                     ok_res = ok_py; txt_res = out_py
@@ -621,9 +679,14 @@ fn main() -> i32 {
             }
 
             el_us := (clock_ns() - t_req0) / 1000
-            (r_j, ns) := _cm_text_result_metered(mut ostore, txt_res, not ok_res, max_out, meter_on, req_count, el_us, sess_chars)
-            sess_chars = ns
+            (r_j, ns, sd_n) := _cm_text_result_metered(api, self_exe, base_dir, mut sess_dir, mut ostore, txt_res, not ok_res, max_out, meter_on, req_count, el_us, sess_chars)
+            sess_chars = ns; sess_dir = sd_n
             px_stdout_write_line(api, _cm_rpc_ok(raw_id, r_j))
+
+            // Auto-release oversized scratch & IPC buffers right after large-file/large-payload calls!
+            wf_scratch_trim_all(api)
+            db_shrink_if_large(mut line_buf, 131072, 4096)
+            db_shrink_if_large(mut w_line, 131072, 4096)
         } else {
             px_stdout_write_line(api, _cm_rpc_err(raw_id, -32601, f"Method not found: {method}"))
         }
@@ -635,10 +698,9 @@ fn main() -> i32 {
     db_free(move st_buf)
     px_proc_close(api, mut worker)
     db_free(move worker.read_buf)
-    hb_bridge_stop(mut br)
+    if br_started { hb_bridge_stop(mut br) } else { buf_free(move br.client_fds); buf_free(move br.rb_ptrs); buf_free(move br.rb_lens); buf_free(move br.rb_caps) }
     hb_close_all(mut hub)
     hb_free(move hub)
-    px_timer_1ms(false)
     if str_len(sess_dir) > 0 { _ := shutil_rmtree(sess_dir) }
     return 0
 }

@@ -29,6 +29,20 @@ fn db_clear(mut db: DynBuf) {
     db.len = 0
 }
 
+// Shrink an oversized reusable DynBuf back to `target_cap` after a large request so idle RAM stays minimal.
+fn db_shrink_if_large(mut db: DynBuf, max_keep: i64, target_cap: i64) {
+    if db.cap <= max_keep { return }
+    nc := if target_cap < 64 { 64 } else { target_cap }
+    unsafe {
+        np := mem_alloc_aligned(nc + 16)
+        if np == 0 { return }
+        if db.ptr != 0 { mem_free_aligned(db.ptr) }
+        db.ptr = np
+        db.len = 0
+        db.cap = nc
+    }
+}
+
 fn db_reserve(mut db: DynBuf, extra: i64) {
     if extra <= 0 or db.len + extra <= db.cap { return }
     mut ncap := if db.cap < 64 { 64 } else { db.cap * 2 }
@@ -800,7 +814,8 @@ fn out_store_put_file(mut st: OutStore, text: str) -> (str, str) {
     if st.slots == 0 { return ("", "") }
     n := str_len(text)
     if n <= 0 { return ("", "") }
-    mut cap_n := if n > 8388608 { 8388608 } else { n }
+    mut ram_lim := if str_len(st.dir) > 0 { 524288 } else { 4194304 }
+    mut cap_n := if n > ram_lim { ram_lim } else { n }
     while cap_n > 0 and cap_n < n and (str_byte(text, cap_n) & 0xC0) == 0x80 { cap_n -= 1 }
     st.seq = st.seq + 1
     slot := (st.seq - 1) & 7
@@ -852,8 +867,8 @@ fn out_store_get(st: OutStore, id_raw: str) -> (bool, str) {
                 p := ptr_read_i64(st.slots, k * 3 + 1)
                 ln := ptr_read_i64(st.slots, k * 3 + 2)
                 if p != 0 and ln > 0 {
-                    // If RAM slot hit the 8MB cap and full disk copy exists, prefer full disk copy!
-                    if ln >= 8388608 and str_len(st.dir) > 0 {
+                    // If RAM slot hit the 512KB cap and full disk copy exists, prefer full disk copy!
+                    if ln >= 524288 and str_len(st.dir) > 0 {
                         cand_big := f"{st.dir}/out_{want}.txt"
                         if fs_is_file(cand_big) {
                             full_d := fs_read_text(cand_big) or ""

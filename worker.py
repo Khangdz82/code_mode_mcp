@@ -3,6 +3,7 @@
 """Persistent Python worker for Code Mode: fast capture, preloaded toolkit, and session state."""
 import ast
 import builtins
+from collections import deque
 import io
 import json
 import linecache
@@ -46,6 +47,7 @@ STATE = {
     "MEM": {},
 }
 _EXEC_SEQ = 0
+_LC_KEYS = deque()
 
 
 class _BytesToTextBuffer:
@@ -92,6 +94,9 @@ def execute(code, cwd=None):
         _EXEC_SEQ += 1
         filename = "<py_exec_%d>" % _EXEC_SEQ
         linecache.cache[filename] = (len(code), None, code.splitlines(keepends=True), filename)
+        _LC_KEYS.append(filename)
+        while len(_LC_KEYS) > 32:
+            linecache.cache.pop(_LC_KEYS.popleft(), None)
         tree = ast.parse(code, filename, "exec")
         last_expr = None
         if tree.body and isinstance(tree.body[-1], ast.Expr):

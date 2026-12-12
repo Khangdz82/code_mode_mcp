@@ -7,6 +7,7 @@ use std::str
 use std::ds
 use std::fs
 use std::path
+use std::difflib
 use src_vyn::jsonx
 use src_vyn::proc
 use src_vyn::hub
@@ -415,7 +416,7 @@ fn _cl_cm_parse_i64(s: str, def_v: i64) -> i64 {
 fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
     argc := svec_len(argv)
     if argc < 1 {
-        return (true, "cm (Code Mode v4.0 Vyn AVX2 CLI): grep|glob|trace|sym|map|syms|read|head|tail|stat\n  cm grep [-i] [-F] [-l] [--flat] <pattern> [path]\n  cm glob <pattern> [path]\n  cm trace <symbol> [path]\n  cm sym <file> <sym1> [sym2...]\n  cm map [path] [limit_files]\n  cm syms [path]\n  cm read <file> [ranges_csv e.g. 1-40,200-230]\n  cm head <file> [n]  |  cm tail <file> [n]  |  cm stat <path>")
+        return (true, "cm (Code Mode v4.0 Vyn AVX2 CLI): grep|glob|trace|sym|map|syms|read|head|tail|stat|ls|tree|diff\n  cm grep [-i] [-F] [-l] [--flat] <pattern> [path]\n  cm glob <pattern> [path]  |  cm ls [path]  |  cm tree [path] [depth]\n  cm trace <symbol> [path]  |  cm sym <file> <sym1> [sym2...]  |  cm map [path] [limit]\n  cm read <file> [ranges_csv]  |  cm head/tail <file> [n]  |  cm stat <path>  |  cm diff <a> <b>")
     }
     sub := svec_get(argv, 0)
     sc := wf_main_scratch(api)
@@ -513,6 +514,33 @@ fn cl_eval_cm_argv(api: PxApi, cwd: str, argv: StrVec) -> (bool, str) {
     if str_eq(sub, "stat") {
         tgt := if argc >= 2 { svec_get(argv, 1) } else { "." }
         return (true, ff_stat_sc(api, sc, _cl_cm_resolve(cwd, tgt)))
+    }
+
+    if str_eq(sub, "ls") {
+        tgt := if argc >= 2 { svec_get(argv, 1) } else { "." }
+        return (true, ff_ls_sc(api, sc, _cl_cm_resolve(cwd, tgt), false, 500))
+    }
+
+    if str_eq(sub, "tree") {
+        tgt := if argc >= 2 { svec_get(argv, 1) } else { "." }
+        md := if argc >= 3 { _cl_cm_parse_i64(svec_get(argv, 2), 3) } else { 3 }
+        return (true, ff_tree_sc(api, sc, _cl_cm_resolve(cwd, tgt), md, false, 300))
+    }
+
+    if str_eq(sub, "diff") {
+        if argc < 3 { return (false, "Usage: cm diff <fileA> <fileB>") }
+        ra := svec_get(argv, 1)
+        rb := svec_get(argv, 2)
+        fa := _cl_cm_resolve(cwd, ra)
+        fb := _cl_cm_resolve(cwd, rb)
+        (ok_eq, is_eq) := ff_files_identical_sc(api, sc, fa, fb)
+        if ok_eq and is_eq { return (true, "") }
+        ta := ff_read_slice_sc(api, sc, fa, 1, 0, false, 33554432) or "__CM_ERR__"
+        if str_eq(ta, "__CM_ERR__") { return (false, f"Cannot read: {ra}") }
+        tb := ff_read_slice_sc(api, sc, fb, 1, 0, false, 33554432) or "__CM_ERR__"
+        if str_eq(tb, "__CM_ERR__") { return (false, f"Cannot read: {rb}") }
+        if str_eq(ta, tb) { return (true, "") }
+        return (true, diff_unified(ta, tb, ra, rb, 3))
     }
 
     return (false, f"Unknown cm subcommand '{sub}'. Run `cm` with no args for help.")

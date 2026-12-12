@@ -940,8 +940,12 @@ fn _nx_run_ro_step_sc(api: PxApi, sc: i64, base_cwd: str, op: str, step_j: str, 
         if is_files {
             lbl_a = a
             lbl_b = b
-            a = ff_read_slice_sc(api, sc, _nx_resolve(base_cwd, a), 1, 0, false, 33554432) or return (false, op, f"Cannot read: {a}")
-            b = ff_read_slice_sc(api, sc, _nx_resolve(base_cwd, b), 1, 0, false, 33554432) or return (false, op, f"Cannot read: {b}")
+            fa := _nx_resolve(base_cwd, a)
+            fb := _nx_resolve(base_cwd, b)
+            (ok_eq, is_eq) := ff_files_identical_sc(api, sc, fa, fb)
+            if ok_eq and is_eq { return (true, op, "") }
+            a = ff_read_slice_sc(api, sc, fa, 1, 0, false, 33554432) or return (false, op, f"Cannot read: {a}")
+            b = ff_read_slice_sc(api, sc, fb, 1, 0, false, 33554432) or return (false, op, f"Cannot read: {b}")
         }
         if str_eq(a, b) { return (true, op, "") }
         return (true, op, diff_unified(a, b, lbl_a, lbl_b, ctx))
