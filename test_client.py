@@ -118,15 +118,15 @@ def test_core_repl():
         print("tools:", tools)
         assert tools == ["ax_exec", "py_exec", "py_reset"], tools
 
-        # Pure Axon zero-Python cold call (no worker spawned yet)
+        # Pure Vyn zero-Python cold call (no worker spawned yet)
         t_ax0 = time.perf_counter()
-        ax1 = sess.ax_exec({"op": "stat", "path": "axon.toml"}, cwd=BASE)
+        ax1 = sess.ax_exec({"op": "stat", "path": "vyn.toml"}, cwd=BASE)
         ax_ms = (time.perf_counter() - t_ax0) * 1000
         ax1_txt = ax1["result"]["content"][0]["text"]
         print(f"ax_exec #1 cold ({ax_ms:.2f}ms):", ax1_txt)
         assert ax1["result"]["isError"] is False and "file size=" in ax1_txt
 
-        # Batch native ops in pure Axon + $prev/$0 chaining + paths_from + find_symbols
+        # Batch native ops in pure Vyn + $prev/$0 chaining + paths_from + find_symbols
         with tempfile.TemporaryDirectory() as ax_tmp:
             axb = sess.ax_exec([
                 {"op": "create_file", "path": "a.txt", "content": "one\ntwo\nthree\n"},
@@ -157,36 +157,36 @@ def test_core_repl():
 
             # Regression: anchored regex, multi-branch alternation, subdir traversal, files_only with ^, glob top-only vs recursive, append, deletion edit, & parallel waves
             axr = sess.ax_exec([
-                {"op": "create_file", "path": "nested/deep.ax", "content": "// hdr\r\nfn target_one() {\r\n    check_stmt(1)\r\n}\r\n    fn indented_skip()\r\n"},
+                {"op": "create_file", "path": "nested/deep.vyn", "content": "// hdr\r\nfn target_one() {\r\n    check_stmt(1)\r\n}\r\n    fn indented_skip()\r\n"},
                 {"op": "create_file", "path": ".env", "content": "K=1\n"},
                 {"op": "write", "path": "a.txt", "content": "FOUR\n", "append": True},
                 {"op": "grep", "path": ".", "pattern": "^fn ", "files_only": True},
-                {"op": "grep", "path": "nested/deep.ax", "pattern": "^fn target_one|check_stmt|missing_alt"},
-                {"op": "grep", "path": "nested/deep.ax", "pattern": "^fn "},
+                {"op": "grep", "path": "nested/deep.vyn", "pattern": "^fn target_one|check_stmt|missing_alt"},
+                {"op": "grep", "path": "nested/deep.vyn", "pattern": "^fn "},
                 {"op": "grep", "path": ".", "pattern": "check_stmt\\(1\\)$"},
-                {"op": "glob", "pattern": "*.ax", "path": "."},
-                {"op": "glob", "pattern": "nested/*.ax", "path": "."},
+                {"op": "glob", "pattern": "*.vyn", "path": "."},
+                {"op": "glob", "pattern": "nested/*.vyn", "path": "."},
                 {"op": "glob", "pattern": ".env", "path": "."},
                 {"op": "read", "path": "a.txt"},
             ], cwd=ax_tmp)
             axr_txt = axr["result"]["content"][0]["text"]
             assert axr["result"]["isError"] is False, axr_txt
-            assert "nested/deep.ax" in axr_txt and "@deep.ax\n2: fn target_one()" in axr_txt and "3:     check_stmt(1)" in axr_txt, axr_txt
-            assert "deep.ax:2: fn target_one()" in axr_txt and "indented_skip" not in axr_txt, axr_txt
-            assert "=== [7] glob ===\n\n=== [8] glob ===\nnested/deep.ax" in axr_txt, axr_txt
+            assert "nested/deep.vyn" in axr_txt and "@deep.vyn\n2: fn target_one()" in axr_txt and "3:     check_stmt(1)" in axr_txt, axr_txt
+            assert "deep.vyn:2: fn target_one()" in axr_txt and "indented_skip" not in axr_txt, axr_txt
+            assert "=== [7] glob ===\n\n=== [8] glob ===\nnested/deep.vyn" in axr_txt, axr_txt
             assert "=== [9] glob ===\n.env" in axr_txt and "FOUR" in axr_txt, axr_txt
 
             # v3.2 token-saving superpowers: silent + $var + filter + pick + read_symbol + repo_map + flat grep
             axv = sess.ax_exec([
-                {"op": "glob", "pattern": "**/*.ax", "as": "ax_files", "silent": True},
-                {"op": "read_symbol", "path": "$ax_files", "symbols": ["target_one"]},
+                {"op": "glob", "pattern": "**/*.vyn", "as": "vyn_files", "silent": True},
+                {"op": "read_symbol", "path": "$vyn_files", "symbols": ["target_one"]},
                 {"op": "repo_map", "path": "."},
-                {"op": "grep", "path": "nested/deep.ax", "pattern": "^fn target_one|check_stmt", "flat": True},
+                {"op": "grep", "path": "nested/deep.vyn", "pattern": "^fn target_one|check_stmt", "flat": True},
             ], cwd=ax_tmp)
             axv_txt = axv["result"]["content"][0]["text"]
             assert axv["result"]["isError"] is False, axv_txt
-            assert "=== [0]" not in axv_txt and "@deep.ax:2-4 (function target_one)" in axv_txt, axv_txt
-            assert "deep.ax (5L): target_one, indented_skip" in axv_txt and "deep.ax:2: fn target_one()" in axv_txt, axv_txt
+            assert "=== [0]" not in axv_txt and "@deep.vyn:2-4 (function target_one)" in axv_txt, axv_txt
+            assert "deep.vyn (5L): target_one, indented_skip" in axv_txt and "deep.vyn:2: fn target_one()" in axv_txt, axv_txt
 
         # Lazy Python worker startup + persistent REPL checks
         t0 = time.perf_counter()
@@ -246,8 +246,8 @@ def test_core_repl():
         assert r_80k["result"]["isError"] is False and "BIG_80K_OK" in r_80k["result"]["content"][0]["text"], r_80k
 
         # Regression: ax_exec ls recursive=true + batch timeout enforcement
-        r_ls_rec = sess.ax_exec({"op": "ls", "path": "src_ax", "recursive": True}, cwd=BASE)
-        assert r_ls_rec["result"]["isError"] is False and "main.ax" in r_ls_rec["result"]["content"][0]["text"], r_ls_rec
+        r_ls_rec = sess.ax_exec({"op": "ls", "path": "src_vyn", "recursive": True}, cwd=BASE)
+        assert r_ls_rec["result"]["isError"] is False and "main.vyn" in r_ls_rec["result"]["content"][0]["text"], r_ls_rec
         t_axto = time.perf_counter()
         r_axto = sess.ax_exec({"op": "sh", "cmd": f'"{sys.executable}" -c "import time; time.sleep(5)"'}, timeout=1)
         axto_s = time.perf_counter() - t_axto
@@ -630,7 +630,7 @@ def test_cloudflare_mcp_hub():
             sess2.close()
 
 
-def test_axon_cli_installer():
+def test_vyn_cli_installer():
     with tempfile.TemporaryDirectory() as tmp:
         cfg_dir = os.path.join(tmp, ".gemini", "config")
         os.makedirs(cfg_dir)
@@ -660,7 +660,7 @@ def main():
     test_core_repl()
     test_builtin_toolkit()
     test_cloudflare_mcp_hub()
-    test_axon_cli_installer()
+    test_vyn_cli_installer()
     print("ALL CHECKS PASSED")
 
 

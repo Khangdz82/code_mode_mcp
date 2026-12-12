@@ -1,5 +1,5 @@
-// Code Mode Native Core (`core_ax/code_mode_core.ax`)
-// Compiled with `axc build --shared --simd=avx2 --shield` into native x64 PE DLL.
+// Code Mode Native Core (`core_vyn/code_mode_core.vyn`)
+// Compiled with `vync build --shared --simd=avx2 --shield` into native x64 PE DLL.
 // Exports C-ABI AVX2/SWAR kernels for Win32 UTF-16 traversal, literal grep, line-slicing, and head/tail.
 
 use std::ffi

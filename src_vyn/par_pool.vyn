@@ -1,4 +1,4 @@
-// Zero-Contention Persistent Multi-Core Fork-Join Worker Pool (`src_ax/par_pool.ax`).
+// Zero-Contention Persistent Multi-Core Fork-Join Worker Pool (`src_vyn/par_pool.vyn`).
 // Uses OS Win32 SRWLOCK + CONDITION_VARIABLE + CreateThread (`std::threading`) with:
 //   - Lazy initialization (0 threads spawned until first parallel task)
 //   - Lock-free atomic work stealing (`atomic_add_i64`) — 0 mutex ops per item
@@ -8,7 +8,7 @@
 use std::ffi
 use std::os
 use std::threading
-use src_ax::proc
+use src_vyn::proc
 
 // Per-worker persistent scratch block (`WfScratch` flat layout = 128 bytes):
 //   [0] = av (64B)

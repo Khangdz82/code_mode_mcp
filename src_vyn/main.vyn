@@ -1,4 +1,4 @@
-// Code Mode Antigravity v3.0.0 — 100% Pure Axon MCP Host, Bridge & Pre-warmed REPL Orchestrator (`src_ax/main.ax`).
+// Code Mode Antigravity v3.3.0 — 100% Pure Vyn MCP Host, Bridge & Pre-warmed REPL Orchestrator (`src_vyn/main.vyn`).
 
 use std::ffi
 use std::os
@@ -6,11 +6,11 @@ use std::str
 use std::ds
 use std::fs
 use std::path
-use src_ax::jsonx
-use src_ax::proc
-use src_ax::hub
-use src_ax::cli
-use src_ax::native_exec
+use src_vyn::jsonx
+use src_vyn::proc
+use src_vyn::hub
+use src_vyn::cli
+use src_vyn::native_exec
 
 fn _cm_find_python(api: PxApi) -> str {
     ov := px_env_get(api, "CODE_MODE_PYTHON")
@@ -55,7 +55,7 @@ fn _cm_spawn_worker(api: PxApi, python_exe: str, worker_py: str, cwd: str, br: H
 
 fn _cm_upstream_summary(hub: HbHub, dll_exists: bool) -> str {
     cnt := svec_len(hub.srv_names)
-    core_note := if dll_exists { "Axon AVX2" } else { "Axon" }
+    core_note := if dll_exists { "Vyn AVX2" } else { "Vyn" }
     if cnt == 0 {
         return f"[{core_note}; no upstreams]"
     }
@@ -190,7 +190,7 @@ fn main() -> i32 {
     self_exe := px_self_exe(api)
     base_dir := px_dirname(self_exe)
     worker_py := path_join(base_dir, "worker.py")
-    dll_exists := fs_is_file(path_join(path_join(base_dir, "core_ax"), "code_mode_core.dll"))
+    dll_exists := fs_is_file(path_join(path_join(base_dir, "core_vyn"), "code_mode_core.dll"))
 
     // CLI mode check (`--preview`, `--print-json`, `--write`, `--claude`, `--cursor`, `--windsurf`, `--all`, `--wrap-mcp`, `--unwrap-mcp`, `--help`)
     argc := args_count()
@@ -256,7 +256,7 @@ fn main() -> i32 {
             mut rdb := db_new(1024)
             db_push_str(mut rdb, "{\"protocolVersion\":\"")
             jx_push_escaped(mut rdb, proto)
-            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"3.3.0-axon\"},\"instructions\":\"")
+            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"3.3.0-vyn\"},\"instructions\":\"")
             jx_push_escaped(mut rdb, instr)
             db_push_str(mut rdb, "\"}")
             px_stdout_write_line(api, _cm_rpc_ok(raw_id, db_take_str(move rdb)))

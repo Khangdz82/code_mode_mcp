@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""In-process ctypes bridge to Axon native core DLL (`core_ax/code_mode_core.dll`)."""
+"""In-process ctypes bridge to Vyn native core DLL (`core_vyn/code_mode_core.dll`)."""
 import ctypes
 import os
 import platform
@@ -11,7 +11,7 @@ _DLL_PATH = os.path.join(_HERE, "code_mode_core.dll")
 
 
 def _load_core():
-    if os.environ.get("CODE_MODE_DISABLE_AXON") == "1":
+    if os.environ.get("CODE_MODE_DISABLE_VYN") == "1" or os.environ.get("CODE_MODE_DISABLE_AXON") == "1":
         return None
     if platform.system() != "Windows" or struct.calcsize("P") * 8 != 64:
         return None
@@ -38,7 +38,8 @@ def _load_core():
 
 
 _LIB = _load_core()
-AXON_ACTIVE = _LIB is not None
+VYN_ACTIVE = _LIB is not None
+AXON_ACTIVE = VYN_ACTIVE
 
 
 def _run_scan(root_bytes, pat_bytes, ext_bytes, flags, max_results):
@@ -73,7 +74,7 @@ def _run_scan(root_bytes, pat_bytes, ext_bytes, flags, max_results):
 
 
 def ax_walk_files(root, ext="", include_hidden=False, limit=100000):
-    """Walk directory via native Win32 UTF-16 + Axon pruning, returning relative POSIX paths."""
+    """Walk directory via native Win32 UTF-16 + Vyn pruning, returning relative POSIX paths."""
     if _LIB is None:
         return None
     flags = 8 | (2 if include_hidden else 0)
@@ -108,7 +109,7 @@ def ax_grep_literal(root, pattern, ext="", ignore_case=False, include_hidden=Fal
 
 
 def ax_read_slice(path, start_line=1, end_line=0, numbered=False):
-    """Read 1-based line slice via native Axon SWAR newline scanner."""
+    """Read 1-based line slice via native Vyn SWAR newline scanner."""
     if _LIB is None:
         return None
     path_bytes = path.encode("utf-8")
@@ -139,7 +140,7 @@ def ax_read_slice(path, start_line=1, end_line=0, numbered=False):
 
 
 def ax_head_tail(path, n=50, tail_mode=False):
-    """Read first/last n lines via native Axon AVX2 kernel."""
+    """Read first/last n lines via native Vyn AVX2 kernel."""
     if _LIB is None or not hasattr(_LIB, "ax_head_tail"):
         return None
     if n <= 0:

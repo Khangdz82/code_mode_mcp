@@ -4,12 +4,12 @@
 
 Instead of flooding agent context with dozens of raw MCP tool schemas and paying an LLM round-trip per read, grep, or shell call, Code Mode exposes **3 tools** (`ax_exec`, `py_exec`, `py_reset`, **~368 tokens total** vs Cloudflare's ~1,000-token baseline):
 
-- **`ax_exec`** runs **32 native ops** (file, multi-range `read`, structural `read_symbol`, `trace_symbol`, `repo_map`, 5-tier AVX2 `grep`, `glob`, smart-hint `edit`, shell with ANSI/CR scrub, HTTP/HTML-to-text, zero-loss `read_out`, and pipelined upstream MCP) **100% natively in Pure Vyn/Axon (`-O3 --simd=avx2 --shield`)** — **0.91 ms** cold start, 4-core lock-free parallelism, **0 Python processes**, plus 1-request mega-batching (`for_each`/`$item`, `stop_on_error`, `if_ok`/`if_err`/`if_match`, `"silent": true`, `$var`, `pick`, `filter`).
+- **`ax_exec`** runs **32 native ops** (file, multi-range `read`, structural `read_symbol`, `trace_symbol`, `repo_map`, 5-tier AVX2 `grep`, `glob`, smart-hint `edit`, shell with ANSI/CR scrub, HTTP/HTML-to-text, zero-loss `read_out`, and pipelined upstream MCP) **100% natively in Pure Vyn (`-O3 --simd=avx2 --shield`)** — **0.91 ms** cold start, 4-core lock-free parallelism, **0 Python processes**, plus 1-request mega-batching (`for_each`/`$item`, `stop_on_error`, `if_ok`/`if_err`/`if_match`, `"silent": true`, `$var`, `pick`, `filter`).
 - **`py_exec` / `py_reset`** spins up a persistent Python 3.11 session **lazily on first Python call** with **48 zero-import built-in tools** (including `read(ranges=...)`, `read_symbol`, `trace_symbol`, `repo_map`, `pick`, `compact`, durable `snippets`, `sqlite_query`, `read_csv`, and multi-server pipelined `mcp.parallel`).
 
 ## Why Two Tiers?
 
-| Dimension | `ax_exec` (Pure Axon AVX2 + 4-Core Pool) | `py_exec` (Lazy Python REPL + AVX2 DLL) |
+| Dimension | `ax_exec` (Pure Vyn AVX2 + 4-Core Pool) | `py_exec` (Lazy Python REPL + AVX2 DLL) |
 |---|---|---|
 | **Cold / warm latency** | **0.88 ms** cold (0 Python startup) | **134.7 ms** first call (`0.3 ms` warm) |
 | **Runtime overhead** | In-process Win32 + 5-tier AVX2 + lock-free pool | Persistent pipe + keep-alive TCP bridge |
@@ -26,17 +26,17 @@ Instead of flooding agent context with dozens of raw MCP tool schemas and paying
 Any MCP Client (Claude Code / Cursor / Windsurf / Antigravity / Zed / Codex / Cline)
    │  MCP stdio JSON-RPC 2.0 (ax_exec, py_exec, py_reset · ~331 tokens)
    ▼
-code-mode.exe  [Pure Axon v1.2.2 · -O3 --simd=avx2 --shield · 485 KB]
-   ├── ax_exec (native_exec.ax + fast_fs.ax + fast_rx.ax + par_pool.ax)
+code-mode.exe  [Pure Vyn v1.2.5 · -O3 --simd=avx2 --shield · 492 KB]
+   ├── ax_exec (native_exec.vyn + fast_fs.vyn + fast_rx.vyn + par_pool.vyn)
    │     ├── 5-tier AVX2 regex engine + 4-core lock-free fork-join pool
-   │     ├── Win32 UTF-16 traversal, grouped grep/symbols, read_symbol, repo_map
-   │     ├── $prev / $0..$9 / $var pipelines, silent intermediates, native pick/filter, ANSI scrub
+   │     ├── Win32 UTF-16 traversal, grouped grep/symbols, read_symbol, trace_symbol, repo_map
+   │     ├── $prev / $0..$9 / $var pipelines, silent intermediates, for_each, stop_on_error, if_ok/if_err, native pick/filter, ANSI scrub
    │     ├── Zero-loss 8-slot OutStore ring cache (4 MB/slot, 500K max_output, read_out recovery)
    │     └── Direct in-process stdio-pipelined McpHub dispatch (0 Python, 0 TCP loopback)
    │
    ├── Win32 Pipe + 1ms Timer Loop (lazy-spawned on first py_exec)
-   │     └── worker.py (persistent session state + 47 built-in globals, 0 `[value] None` noise)
-   │           ├── toolkit.py ──► core_ax/code_mode_core.dll (AVX2 streaming & backward-seek)
+   │     └── worker.py (persistent session state + 48 built-in globals, 0 `[value] None` noise)
+   │           ├── toolkit.py ──► core_vyn/code_mode_core.dll (AVX2 streaming & backward-seek)
    │           └── mcp_client.py (keep-alive loopback TCP + per-server pipelined mcp.parallel)
    │
    └── Native McpHub + Fingerprint Schema Cache + JSON Minifier + Typed Stubs
@@ -77,7 +77,7 @@ code-mode.exe  [Pure Axon v1.2.2 · -O3 --simd=avx2 --shield · 485 KB]
     {"op": "repo_map", "path": "src", "max_syms": 6},
     {"op": "grep", "path": "src", "pattern": "retry_limit", "files_only": true, "as": "hit", "silent": true},
     {"op": "read_symbol", "path": "$hit", "symbols": ["fetch_with_retry"]},
-    {"op": "mcp_stubs", "server": "axon"},
+    {"op": "mcp_stubs", "server": "vyn"},
     {"op": "fetch", "url": "https://api.example.com/status", "pick": "status,items[].name"}
   ]
 }
@@ -97,7 +97,7 @@ checks = sh_many(["pytest -q", "ruff check src"])
 tools = mcp.search("image")
 results = mcp.parallel([
     ("omni-studio/ping", {}),
-    ("axon/axon_targets", {}),
+    ("vyn/vyn_targets", {}),
 ])
 
 print({"hits": len(hits), "tests_ok": all(c.ok for c in checks), "mcp": len(results)})
@@ -105,7 +105,7 @@ print({"hits": len(hits), "tests_ok": all(c.ok for c in checks), "mcp": len(resu
 
 ## Built-in Tool Reference
 
-### Inside `ax_exec` (32 Native Axon Ops)
+### Inside `ax_exec` (32 Native Vyn Ops)
 
 | Category | Ops |
 |---|---|
@@ -166,19 +166,19 @@ Restart your AI client after installing.
 - `CODE_MODE_PREWARM_MCP` — set `1` (or comma-separated server names) to pre-connect upstream MCP servers at startup.
 - `CODE_MODE_PREWARM_PY` — set `1` to eagerly pre-spawn `worker.py` at boot (default is lazy-spawn on first `py_exec`).
 - `CODE_MODE_MCP_CACHE` — set `0` to disable disk schema caching (`~/.gemini/config/code-mode-mcp-cache.json`).
-- `CODE_MODE_DISABLE_AXON` — set `1` to force pure-Python fallback instead of `core_ax/code_mode_core.dll`.
+- `CODE_MODE_DISABLE_VYN` (or `CODE_MODE_DISABLE_AXON`) — set `1` to force pure-Python fallback instead of `core_vyn/code_mode_core.dll`.
 - `CODE_MODE_PYTHON` — explicit `python.exe` path for `worker.py`.
 
 ## Repository Layout
 
 ```text
-code-mode.exe             Compiled Axon v1.2.2 MCP host & CLI installer (win-x64, AVX2 + @shield)
-axon.toml / axon.lock     Axon project manifest & lockfile
-src_ax/                   Pure Axon host sources (main, hub, native_exec, fast_fs, fast_rx, par_pool, proc, jsonx, cli)
-core_ax/                  Axon native AVX2 DLL core (code_mode_core.ax/.dll + ax_native.py)
+code-mode.exe             Compiled Vyn v1.2.5 MCP host & CLI installer (win-x64, AVX2 + @shield)
+vyn.toml / vyn.lock       Vyn project manifest & lockfile
+src_vyn/                  Pure Vyn host sources (main, hub, native_exec, fast_fs, fast_rx, par_pool, proc, jsonx, cli)
+core_vyn/                 Vyn native AVX2 DLL core (code_mode_core.vyn/.dll + vyn_native.py)
 worker.py                 Minimal persistent Python REPL subprocess (lazy-warmed)
-toolkit.py                47-tool lazy-import built-in Python toolkit + Axon DLL dispatch
-mcp_client.py             Worker-side keep-alive + per-server pipelined TCP proxy to Axon McpHub
+toolkit.py                48-tool lazy-import built-in Python toolkit + Vyn DLL dispatch
+mcp_client.py             Worker-side keep-alive + per-server pipelined TCP proxy to Vyn McpHub
 plugin/                   Optional client plugin metadata & compact AGENTS.md guidance
 test_client.py            End-to-end MCP, AVX2 toolkit, hub, and installer test suite
 ```
@@ -186,14 +186,14 @@ test_client.py            End-to-end MCP, AVX2 toolkit, hub, and installer test 
 ## Build & Verify
 
 ```powershell
-# Verify, test, and build native Axon host (AVX2 + @shield)
-axc check --json src_ax/main.ax
-axc test src_ax/hub.ax -O3 --simd=avx2 --shield
-axc build src_ax/main.ax -O3 --simd=avx2 --shield -o code-mode.exe
+# Verify, test, and build native Vyn host (AVX2 + @shield)
+vync check --json src_vyn/main.vyn
+vync test src_vyn/hub.vyn -O3 --simd=avx2 --shield
+vync build src_vyn/main.vyn -O3 --simd=avx2 --shield -o code-mode.exe
 
-# Build native Axon AVX2 DLL core
-axc check --json core_ax/code_mode_core.ax
-axc build core_ax/code_mode_core.ax -O3 --shared --simd=avx2 --shield -o core_ax/code_mode_core.dll
+# Build native Vyn AVX2 DLL core
+vync check --json core_vyn/code_mode_core.vyn
+vync build core_vyn/code_mode_core.vyn -O3 --shared --simd=avx2 --shield -o core_vyn/code_mode_core.dll
 
 # Run full integration suite (without writing __pycache__)
 python -B -u test_client.py
@@ -201,7 +201,7 @@ python -B -u test_client.py
 
 ## Security
 
-- **Axon `@shield` Hardening:** `code-mode.exe` (`12` `@shield` functions across `src_ax/`) and `core_ax/code_mode_core.dll` (`3` `@shield` functions) are compiled with `-O3 --simd=avx2 --shield` (`.text` MAC integrity verification, integer overflow traps, Perceus 0-GC, and `E0502` taint tracking).
+- **Vyn `@shield` Hardening:** `code-mode.exe` (`12` `@shield` functions across `src_vyn/`) and `core_vyn/code_mode_core.dll` (`3` `@shield` functions) are compiled with `-O3 --simd=avx2 --shield` (`.text` MAC integrity verification, integer overflow traps, Perceus 0-GC, and `E0502` taint tracking).
 - **Bridge Auth:** Loopback TCP IPC (`127.0.0.1`) is authenticated via per-session 256-bit CSPRNG token (`BCryptGenRandom` + constant-time `ct_eq_str`), stripped from child shell environments.
 - **Execution Boundary:** `ax_exec` and `py_exec` execute with the host OS permissions of the launching user rather than a container sandbox. Use only in trusted workspaces.
 

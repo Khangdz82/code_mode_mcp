@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from core_ax.ax_native import AXON_ACTIVE, ax_grep_literal, ax_head_tail, ax_read_slice, ax_walk_files
+from core_vyn.vyn_native import AXON_ACTIVE, ax_grep_literal, ax_head_tail, ax_read_slice, ax_walk_files
 
 _POOL = None
 _POOL_LOCK = threading.Lock()
@@ -622,7 +622,7 @@ def glob(pattern, root=".", include_hidden=False, ignore=DEFAULT_IGNORES, limit=
     if not os.path.isdir(scan_root):
         return []
 
-    # Fast top-level single-directory scan (e.g. `*.py`, `src/codegen/*.ax`) — never walks subdirs!
+    # Fast top-level single-directory scan (e.g. `*.py`, `src/codegen/*.vyn`) — never walks subdirs!
     if "/" not in rest_pat and rest_pat != "**":
         matcher = _glob_to_regex(pat)
         ext_hint = _extract_ext_hint(rest_pat)
@@ -831,7 +831,7 @@ def grep(
     ignore=DEFAULT_IGNORES,
     include_hidden=False,
 ):
-    """Fast codebase text/regex search with Axon native SWAR acceleration and ignored-directory pruning."""
+    """Fast codebase text/regex search with Vyn native SWAR acceleration and ignored-directory pruning."""
     root_abs = _resolve_path(path)
     simple_glob, ext_hint = _is_simple_ext_filter(glob_filter)
     if (
@@ -1260,7 +1260,7 @@ def find_symbols(path=".", kind=None, limit=300):
                             break
             except (OSError, SyntaxError):
                 pass
-        elif ext in (".ax", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp"):
+        elif ext in (".vyn", ".ax", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp"):
             try:
                 with open(abs_p, "r", encoding="utf-8", errors="replace") as fh:
                     text = fh.read()
@@ -1286,7 +1286,7 @@ def find_symbols(path=".", kind=None, limit=300):
     return out[:limit]
 
 
-_CODE_EXTS = frozenset({".py", ".ax", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp"})
+_CODE_EXTS = frozenset({".py", ".vyn", ".ax", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".c", ".h", ".cpp"})
 
 
 def _find_brace_end_py(lines, start_idx):

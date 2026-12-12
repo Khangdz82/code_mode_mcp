@@ -1,4 +1,4 @@
-// Growable dynamic byte buffer (`DynBuf`) and full JSON scanner/serializer for Code Mode (`src_ax/jsonx.ax`).
+// Growable dynamic byte buffer (`DynBuf`) and full JSON scanner/serializer for Code Mode (`src_vyn/jsonx.vyn`).
 
 use std::os
 use std::str

@@ -1,11 +1,11 @@
-// Ripgrep-Grade AVX2 Regex Planner, Multi-Literal Rare-Byte SIMD Engine & Zero-Alloc Raw VM (`src_ax/fast_rx.ax`).
+// Ripgrep-Grade AVX2 Regex Planner, Multi-Literal Rare-Byte SIMD Engine & Zero-Alloc Raw VM (`src_vyn/fast_rx.vyn`).
 // 100% line-accurate regex & literal matching directly over raw file buffers with zero per-line heap allocations.
 
 use std::os
 use std::str
 use std::ds
 use std::regex
-use src_ax::jsonx
+use src_vyn::jsonx
 
 // Plan modes:
 //   0 = PLAN_INVALID

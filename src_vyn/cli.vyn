@@ -1,4 +1,4 @@
-// Native Pure-Axon Universal MCP Installer & Cloudflare MCP Wrapper (`src_ax/cli.ax`).
+// Native Pure-Vyn Universal MCP Installer & Cloudflare MCP Wrapper (`src_vyn/cli.vyn`).
 // Supports Antigravity, Claude Code, Cursor, Windsurf, and generic MCP clients.
 
 use std::ffi
@@ -7,9 +7,9 @@ use std::str
 use std::ds
 use std::fs
 use std::path
-use src_ax::jsonx
-use src_ax::proc
-use src_ax::hub
+use src_vyn::jsonx
+use src_vyn::proc
+use src_vyn::hub
 
 fn _cl_home(api: PxApi) -> str {
     h1 := px_env_get(api, "USERPROFILE")
@@ -155,7 +155,7 @@ fn cl_run_cli(api: PxApi, self_exe: str, base_dir: str) -> i32 {
     }
 
     if show_help {
-        println("Code Mode Antigravity v3.0.0 (Pure Axon @shield MCP Host)")
+        println("Code Mode Antigravity v3.3.0 (Pure Vyn @shield MCP Host)")
         println("Usage:")
         println("  code-mode.exe                    Start MCP stdio JSON-RPC 2.0 server")
         println("  code-mode.exe --preview          Dry-run preview (MCP snippet, configs, upstreams)")
@@ -183,11 +183,11 @@ fn cl_run_cli(api: PxApi, self_exe: str, base_dir: str) -> i32 {
 
     worker_py := path_join(base_dir, "worker.py")
     plugin_src := path_join(base_dir, "plugin")
-    dll_path := path_join(path_join(base_dir, "core_ax"), "code_mode_core.dll")
-    println(f"Exe    : {self_exe}")
-    println(f"Worker : {worker_py} (exists={fs_is_file(worker_py)})")
-    println(f"AxCore : {dll_path} (exists={fs_is_file(dll_path)})")
-    println(f"Plugin : {plugin_src} (exists={fs_is_dir(plugin_src)})")
+    dll_path := path_join(path_join(base_dir, "core_vyn"), "code_mode_core.dll")
+    println(f"Exe     : {self_exe}")
+    println(f"Worker  : {worker_py} (exists={fs_is_file(worker_py)})")
+    println(f"VynCore : {dll_path} (exists={fs_is_file(dll_path)})")
+    println(f"Plugin  : {plugin_src} (exists={fs_is_dir(plugin_src)})")
     println("")
     println(_cl_pretty_snippet(self_exe, true))
     println("")

@@ -1,4 +1,4 @@
-// Native Pure-Axon Cloudflare Code Mode Upstream MCP Hub, Schema Cache & Keep-Alive Bridge (`src_ax/hub.ax`).
+// Native Pure-Vyn Cloudflare Code Mode Upstream MCP Hub, Schema Cache & Keep-Alive Bridge (`src_vyn/hub.vyn`).
 
 use std::ffi
 use std::os
@@ -11,8 +11,8 @@ use std::tls
 use std::url
 use std::crypto
 use std::os_auth
-use src_ax::jsonx
-use src_ax::proc
+use src_vyn::jsonx
+use src_vyn::proc
 
 struct HbHub {
     api: PxApi

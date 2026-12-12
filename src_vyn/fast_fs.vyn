@@ -1,9 +1,9 @@
-// Unified Native Win32 UTF-16 + AVX2 + Multi-Core Filesystem, Glob, Grep, Reader & Symbol Extractor (`src_ax/fast_fs.ax`).
+// Unified Native Win32 UTF-16 + AVX2 + Multi-Core Filesystem, Glob, Grep, Reader & Symbol Extractor (`src_vyn/fast_fs.vyn`).
 // Combines:
 //   - Cached Win32 FindFirstFileExW (FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH) & WIN32_FIND_DATAW size filtering
 //   - Persistent per-worker scratch buffers (0 per-call 4MB VirtualAlloc churn)
-//   - Ripgrep-grade 5-tier AVX2 regex planner + rare-byte multi-literal SIMD + zero-alloc raw-pointer VM (`src_ax::fast_rx`)
-//   - Chunked lock-free multi-core directory grep & symbol extraction (`src_ax::par_pool`) with 100% deterministic ordering
+//   - Ripgrep-grade 5-tier AVX2 regex planner + rare-byte multi-literal SIMD + zero-alloc raw-pointer VM (`src_vyn::fast_rx`)
+//   - Chunked lock-free multi-core directory grep & symbol extraction (`src_vyn::par_pool`) with 100% deterministic ordering
 //   - Streaming AVX2 `ff_head_tail` & zero-per-line-alloc `ff_read_slice`
 
 use std::ffi
@@ -15,10 +15,10 @@ use std::glob
 use std::regex
 use std::shutil
 use std::difflib
-use src_ax::jsonx
-use src_ax::proc
-use src_ax::fast_rx
-use src_ax::par_pool
+use src_vyn::jsonx
+use src_vyn::proc
+use src_vyn::fast_rx
+use src_vyn::par_pool
 
 unsafe fn _ff_eq_lit(p: i64, n: i64, s: str) -> bool {
     if n != str_len(s) { return false }
@@ -1299,7 +1299,7 @@ fn _ff_sym_par_worker(warg: i64) -> i64 {
 }
 
 fn _ff_is_code_ext(rel: str) -> bool {
-    return str_ends_with(rel, ".py") or str_ends_with(rel, ".ax") or str_ends_with(rel, ".js") or str_ends_with(rel, ".ts") or str_ends_with(rel, ".jsx") or str_ends_with(rel, ".tsx") or str_ends_with(rel, ".go") or str_ends_with(rel, ".rs") or str_ends_with(rel, ".java") or str_ends_with(rel, ".c") or str_ends_with(rel, ".h") or str_ends_with(rel, ".cpp")
+    return str_ends_with(rel, ".py") or str_ends_with(rel, ".vyn") or str_ends_with(rel, ".ax") or str_ends_with(rel, ".js") or str_ends_with(rel, ".ts") or str_ends_with(rel, ".jsx") or str_ends_with(rel, ".tsx") or str_ends_with(rel, ".go") or str_ends_with(rel, ".rs") or str_ends_with(rel, ".java") or str_ends_with(rel, ".c") or str_ends_with(rel, ".h") or str_ends_with(rel, ".cpp")
 }
 
 // Extract function/class/struct symbol outlines with 0 per-line allocs + multi-core + optional grouped token savings!

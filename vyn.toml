@@ -4,7 +4,7 @@ version = "3.3.0"
 edition = "2026"
 
 [compiler]
-entry = "src_ax/main.ax"
+entry = "src_vyn/main.vyn"
 target = "native"
 opt-level = "release"
 perceus-ownership = true

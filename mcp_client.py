@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Minimal worker-side proxy talking to native Axon McpHub over keep-alive loopback TCP."""
+"""Minimal worker-side proxy talking to native Vyn McpHub over keep-alive loopback TCP."""
 import json
 import socket
 import threading

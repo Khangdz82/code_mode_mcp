@@ -1,4 +1,4 @@
-// Native OS Process Pipes, Buffered Stdio, File Stat, and Socket Multiplexing (`src_ax/proc.ax`).
+// Native OS Process Pipes, Buffered Stdio, File Stat, and Socket Multiplexing (`src_vyn/proc.vyn`).
 
 use std::ffi
 use std::str
@@ -7,7 +7,7 @@ use std::ds
 use std::fs
 use std::path
 use std::net
-use src_ax::jsonx
+use src_vyn::jsonx
 
 struct PxApi {
     k32: i64
@@ -814,7 +814,7 @@ fn test_proc_pipes_and_select() {
     mut ek := svec_new(2, 64)
     mut ev := svec_new(2, 64)
     svec_push(mut ek, "AX_TEST_ENV")
-    svec_push(mut ev, "hello_axon")
+    svec_push(mut ev, "hello_vyn")
     mut p := px_spawn_pipes(api, "cmd.exe /d /s /c \"set /p v= & echo %AX_TEST_ENV%\"", "", ek, ev) or px_proc_empty()
     assert(p.alive)
     svec_free(move ek)
@@ -833,7 +833,7 @@ fn test_proc_pipes_and_select() {
         tries += 1
     }
     assert(got)
-    assert(str_find(db_to_str(line), "hello_axon", 0) >= 0)
+    assert(str_find(db_to_str(line), "hello_vyn", 0) >= 0)
     db_free(move line)
     px_proc_close(api, mut p)
 

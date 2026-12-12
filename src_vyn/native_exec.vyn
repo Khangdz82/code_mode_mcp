@@ -1,4 +1,4 @@
-// Pure Axon Zero-Python Native Batch Executor (`src_ax/native_exec.ax`).
+// Pure Vyn Zero-Python Native Batch Executor (`src_vyn/native_exec.vyn`).
 // Executes workspace file/edit/search/symbol/shell/HTTP ops via fast_fs AVX2 + std::shutil + std::agent_toolkit
 // with $prev / $0..$9 pipeline chaining, HTML text extraction, and direct in-process McpHub calls.
 
@@ -12,12 +12,12 @@ use std::difflib
 use std::subprocess
 use std::fetch
 use std::agent_toolkit
-use src_ax::jsonx
-use src_ax::proc
-use src_ax::hub
-use src_ax::par_pool
-use src_ax::fast_rx
-use src_ax::fast_fs
+use src_vyn::jsonx
+use src_vyn::proc
+use src_vyn::hub
+use src_vyn::par_pool
+use src_vyn::fast_rx
+use src_vyn::fast_fs
 
 struct NxOutcome {
     ok_all: bool
