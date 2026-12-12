@@ -1,6 +1,6 @@
 # Code Mode
 
-**Freehand × Code Mode (`exec`): 1 unified MCP tool (~160 tokens schema), native Vyn AVX2 engine & `cm` CLI, lazy persistent Python 3.11 REPL, 1M zero-loss disk spillover, and passive resource meter in one 495 KB binary.**
+**Freehand × Code Mode (`exec`): 1 unified MCP tool (~140 tokens schema), 0.98 ms native Vyn AVX2 `cm` CLI, lazy persistent Python 3.11 REPL, 1M zero-eviction disk spillover, and passive resource meter in one 508 KB binary.**
 
 Combining Microsoft Research's **Freehand** minimalist architecture (*arXiv:2612.02442*: single tool, no harness cage, self-managed memory, resource meter) with Cloudflare-style **Code Mode** & Pure Vyn AVX2 execution, Code Mode exposes **1 tool (`exec`)**:
 
@@ -13,9 +13,9 @@ Combining Microsoft Research's **Freehand** minimalist architecture (*arXiv:2612
 
 ```text
 Any MCP Client (Antigravity / Claude Code / Cursor / Windsurf / Zed / Codex / Cline)
-   │  MCP stdio JSON-RPC 2.0 — 1 unified tool `exec` (~160 tokens schema)
+   │  MCP stdio JSON-RPC 2.0 — 1 unified tool `exec` (~140 tokens schema)
    ▼
-code-mode.exe  [Pure Vyn v1.2.5 · -O3 --simd=avx2 --shield · ~495 KB]
+code-mode.exe  [Pure Vyn v1.2.5 · -O3 --simd=avx2 --shield · 508 KB]
    ├── `sh`   ──► Raw shell + `cm` native AVX2 CLI on PATH (`--cm grep|trace|sym|map|read|...`)
    ├── `py`   ──► Lazy Win32 pipe → worker.py (48 tools + MEM + CM_DIR + core_vyn/code_mode_core.dll)
    ├── `ops`  ──► Direct 4-core AVX2 native executor (0 Python, 0.9ms cold, 32 ops)

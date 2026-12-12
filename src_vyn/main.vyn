@@ -107,10 +107,17 @@ fn _cm_text_result_metered(
         tok_out := (out_chars + 3) / 4
         tok_sess := (new_sess + 3) / 4
         ms_s := _cm_fmt_elapsed(el_us)
+        mut body_trim := capped
+        blen := str_len(body_trim)
+        if blen > 0 and str_byte(body_trim, blen - 1) == 10 {
+            mut be := blen - 1
+            if be > 0 and str_byte(body_trim, be - 1) == 13 { be -= 1 }
+            body_trim = str_slice(body_trim, 0, be)
+        }
         if str_len(spill_id) > 0 {
-            final_body = f"{capped}\n[cm #{req_no} | {ms_s} | +{tok_out} tok (sess {tok_sess}) | spill={spill_id}]"
+            final_body = f"{body_trim}\n[cm #{req_no} | {ms_s} | +{tok_out} tok (sess {tok_sess}) | spill={spill_id}]"
         } else {
-            final_body = f"{capped}\n[cm #{req_no} | {ms_s} | +{tok_out} tok (sess {tok_sess})]"
+            final_body = f"{body_trim}\n[cm #{req_no} | {ms_s} | +{tok_out} tok (sess {tok_sess})]"
         }
     }
     mut db := db_new(str_len(final_body) * 2 + 128)
@@ -143,15 +150,15 @@ fn _cm_rpc_err(raw_id: str, code: i64, msg: str) -> str {
     return db_take_str(move db)
 }
 
-// Single unified Freehand x Code Mode tool (`exec`, ~160 tokens total!).
+// Single unified Freehand x Code Mode tool (`exec`, ~145 tokens total!).
 fn _cm_tools_list_json(hub: HbHub, dll_exists: bool) -> str {
     summary := _cm_upstream_summary(hub, dll_exists)
-    desc := "Unified execution tool (Freehand x Vyn AVX2). Pass ONE of: `sh` (raw shell; native `cm` AVX2 CLI + `$CM_DIR` ready), `py` (persistent Python 3.11 + 48 AVX2 tools + `mcp.*` + `MEM`/`CM_DIR`), or `ops` (0-Python 4-core AVX2 batch). Default max_output=128k (<=1M) + zero-loss disk spillover. " + summary
+    desc := "Unified Freehand x Vyn AVX2 runtime. Pass one of: `sh` (raw shell; native `cm` AVX2 CLI + `$CM_DIR` ready), `py` (persistent Python + 48 tools + `mcp.*` + `MEM`/`CM_DIR`), or `ops` (0-Python 4-core AVX2 batch). max_output<=1M + disk spillover. " + summary
 
     mut db := db_new(1024)
     db_push_str(mut db, "{\"tools\":[{\"name\":\"exec\",\"description\":\"")
     jx_push_escaped(mut db, desc)
-    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sh\":{\"type\":\"string\",\"description\":\"Shell cmd/script\"},\"py\":{\"type\":\"string\",\"description\":\"Persistent Python code\"},\"ops\":{\"description\":\"0-Python AVX2 op or array\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\",\"default\":60},\"max_output\":{\"type\":\"integer\",\"default\":128000},\"stop_on_error\":{\"type\":\"boolean\",\"default\":false},\"reset\":{\"type\":\"boolean\",\"default\":false}}}}]}")
+    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sh\":{\"type\":\"string\"},\"py\":{\"type\":\"string\"},\"ops\":{},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\"},\"max_output\":{\"type\":\"integer\"},\"stop_on_error\":{\"type\":\"boolean\"},\"reset\":{\"type\":\"boolean\"}}}}]}")
     return db_take_str(move db)
 }
 
@@ -316,8 +323,93 @@ fn _cm_run_py_worker(
     return (false, "Python worker exited unexpectedly.")
 }
 
-fn _cm_run_raw_sh(cmd: str, cwd: str, to_s: i64, check_rc: bool) -> (bool, str) {
-    sr := tk_sh(cmd, cwd, to_s * 1000)
+// Direct 0-spawn in-process fast-path for simple `cm <subcmd> ...` calls (30x faster: ~1ms vs 32ms cmd.exe!).
+// Falls back to real shell whenever pipes/redirects/chaining/env-vars/newlines are present.
+fn _cm_try_fast_cm(api: PxApi, cwd: str, cmd: str) -> (bool, bool, str) {
+    n := str_len(cmd)
+    mut i := 0
+    while i < n and (str_byte(cmd, i) == 32 or str_byte(cmd, i) == 9) { i += 1 }
+    if i + 2 > n { return (false, true, "") }
+    if str_byte(cmd, i) != 99 or str_byte(cmd, i + 1) != 109 { return (false, true, "") }
+    if i + 2 < n and str_byte(cmd, i + 2) != 32 and str_byte(cmd, i + 2) != 9 { return (false, true, "") }
+
+    // Bail out to full shell if any shell metacharacter appears outside double quotes
+    mut k := i + 2
+    mut in_q := false
+    while k < n {
+        b := str_byte(cmd, k)
+        if b == 10 or b == 13 or b == 37 { return (false, true, "") } // \n, \r, %ENV%
+        if b == 34 { in_q = not in_q; k += 1; continue }
+        if not in_q {
+            if b == 124 or b == 62 or b == 60 or b == 38 or b == 59 or b == 94 or b == 96 or b == 36 {
+                return (false, true, "")
+            }
+        }
+        k += 1
+    }
+    if in_q { return (false, true, "") }
+
+    // Parse argv cleanly (supporting double-quoted arguments)
+    mut argv := svec_new(8, 256)
+    mut p := i + 2
+    while p < n {
+        while p < n and (str_byte(cmd, p) == 32 or str_byte(cmd, p) == 9) { p += 1 }
+        if p >= n { break }
+        mut tok := db_new(64)
+        mut q := false
+        while p < n {
+            b := str_byte(cmd, p)
+            if b == 34 { q = not q; p += 1; continue }
+            if not q and (b == 32 or b == 9) { break }
+            db_push_byte(mut tok, b)
+            p += 1
+        }
+        svec_push(mut argv, db_take_str(move tok))
+    }
+    (ok_c, out_c) := cl_eval_cm_argv(api, cwd, argv)
+    svec_free(move argv)
+    return (true, ok_c, if str_len(out_c) > 0 { out_c } else { "(no output)" })
+}
+
+fn _cm_run_raw_sh(api: PxApi, cmd: str, cwd: str, to_s: i64, check_rc: bool, sess_dir: str, req_no: i64) -> (bool, str) {
+    (handled, ok_cm, out_cm) := _cm_try_fast_cm(api, cwd, cmd)
+    if handled {
+        return (if check_rc { ok_cm } else { true }, out_cm)
+    }
+
+    // Windows cmd.exe /c cannot execute raw multiline strings directly -> materialize UTF-8 `@echo off` .cmd script in `$CM_DIR`!
+    mut eff_cmd := cmd
+    mut tmp_script := ""
+    if str_find_byte(cmd, 10, 0) >= 0 or str_find_byte(cmd, 13, 0) >= 0 {
+        if str_len(sess_dir) > 0 {
+            tmp_script = path_join(sess_dir, f"sh_{req_no}.cmd")
+            mut sdb := db_new(str_len(cmd) + 64)
+            db_push_str(mut sdb, "@echo off\r\nchcp 65001 >nul\r\n")
+            mut j := 0
+            cn := str_len(cmd)
+            while j < cn {
+                b := str_byte(cmd, j)
+                if b == 13 {
+                    if j + 1 < cn and str_byte(cmd, j + 1) == 10 { j += 1 }
+                    db_push_str(mut sdb, "\r\n")
+                } else if b == 10 {
+                    db_push_str(mut sdb, "\r\n")
+                } else {
+                    db_push_byte(mut sdb, b)
+                }
+                j += 1
+            }
+            db_push_str(mut sdb, "\r\n")
+            if fs_write_text(tmp_script, db_take_str(move sdb)) {
+                eff_cmd = f"cmd.exe /d /c \"{tmp_script}\""
+            } else {
+                tmp_script = ""
+            }
+        }
+    }
+
+    sr := tk_sh(eff_cmd, cwd, to_s * 1000)
+    if str_len(tmp_script) > 0 { _ := shutil_rmtree(tmp_script) }
     mut db := db_new(str_len(sr.stdout) + str_len(sr.stderr) + 64)
     if sr.exit_code != 0 or sr.timed_out {
         db_push_str(mut db, f"[rc={sr.exit_code}")
@@ -481,13 +573,21 @@ fn main() -> i32 {
                 sh_cmd := jx_obj_get_str(targs, "sh")
                 py_code := jx_obj_get_str(targs, "py")
                 ops_raw := jx_obj_get_raw(targs, "ops")
+                has_sh := str_len(sh_cmd) > 0
+                has_py := str_len(py_code) > 0
                 has_ops := str_len(ops_raw) > 0 and not str_eq(ops_raw, "null")
+                mut mode_cnt := 0
+                if has_sh { mode_cnt += 1 }
+                if has_py { mode_cnt += 1 }
+                if has_ops { mode_cnt += 1 }
 
-                if str_len(sh_cmd) > 0 {
+                if mode_cnt > 1 {
+                    ok_res = false; txt_res = "Specify only ONE mode per call ('sh', 'py', or 'ops')."
+                } else if has_sh {
                     chk_rc := stop_err or jx_obj_get_bool(targs, "check", false)
-                    (ok_sh, out_sh) := _cm_run_raw_sh(sh_cmd, last_cwd, to_s, chk_rc)
+                    (ok_sh, out_sh) := _cm_run_raw_sh(api, sh_cmd, last_cwd, to_s, chk_rc, sess_dir, req_count)
                     ok_res = ok_sh; txt_res = out_sh
-                } else if str_len(py_code) > 0 {
+                } else if has_py {
                     py_req_seq += 1
                     (ok_py, out_py) := _cm_run_py_worker(api, mut hub, mut br, mut worker, mut w_line, python_exe, worker_py, base_dir, last_cwd, req_cwd, py_code, to_s, py_req_seq)
                     ok_res = ok_py; txt_res = out_py
