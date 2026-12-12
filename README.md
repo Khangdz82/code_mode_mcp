@@ -105,16 +105,16 @@ print({"hits": len(hits), "tests_ok": all(c.ok for c in checks), "mcp": len(resu
 
 ## Built-in Tool Reference
 
-### Inside `ax_exec` (32 Native Vyn Ops)
+### Inside `ax_exec` (40 Native Vyn Ops — Zero Python)
 
 | Category | Ops |
 |---|---|
-| **Files & Inspect** | `read` (`ranges`), `read_many` (`paths`/`paths_from`), `read_symbol`, `trace_symbol`, `read_out` (`out_N`/`last`/`list`), `head`, `tail`, `stat` |
-| **Create, Edit & FS** | `create_file`, `write`, `edit` (smart hints), `multi_edit`, `diff`, `mkdir`, `cp`, `mv`, `rm` |
+| **Files & Inspect** | `read` (`ranges`), `read_many` (`paths`/`paths_from`/`symbols`), `read_symbol`, `trace_symbol`, `read_out` (`out_N`/`last`/`list` + error-line digest), `head`, `tail`, `stat`, `wc`, `hash_file` (streaming HW SHA-256), `read_csv`, `sqlite_query` (RO default) |
+| **Create, Edit & Refactor** | `create_file`, `write`, `edit` (`dry_run`, smart hints), `multi_edit` (`dry_run`), `edit_many` (1-op multi-file), `search_replace` (1-op multi-file AVX2 refactor + `dry_run`), `diff` (256KB streaming identity check), `mkdir`, `cp`, `mv`, `rm` |
 | **Search & Code Atlas** | `glob`, `grep` (5-tier AVX2, grouped `@file`), `find_symbols`, `repo_map`, `ls`, `tree` |
-| **Shell & Web** | `sh` (ANSI/CR scrubbed unless `raw_ansi: true`), `fetch` (auto HTML-to-text unless `raw: true`) |
-| **Upstream MCP** | `mcp_servers`, `mcp_search` (camelCase/partial + typed sigs), `mcp_stubs`, `mcp_describe`, `mcp_call` (error sig hints), `mcp_reload` |
-| **Control Flow & Modifiers** | `as` (`$var`), `silent`/`hide`, `for_each` (`$item`/`$idx`), `stop_on_error`, `if_ok`/`if_err`/`if_match`/`if_not_match`/`if_empty`/`if_nonempty`, `pick`, `filter`, `head_lines`, `tail_lines`, `count_only` |
+| **Shell & Web** | `sh` (ANSI/CR scrubbed unless `raw_ansi: true`), `sh_many` (4-core parallel), `fetch` (auto HTML-to-text unless `raw: true`) |
+| **Upstream MCP** | `mcp_servers`, `mcp_search` (camelCase/partial + typed sigs), `mcp_stubs`, `mcp_describe`, `mcp_call` (error sig hints), `mcp_parallel` (32-way multi-server pipelined), `mcp_reload` |
+| **Control Flow & Compaction** | `as` (`$var`), `silent`/`hide`, `for_each` (`$item`/`$idx`), `stop_on_error`, `if_ok`/`if_err`/`if_match`/`if_not_match`/`if_empty`/`if_nonempty`, `pick`, `filter`, `dedup_lines` (`[xN]`), `head_lines`, `tail_lines`, `count_only` |
 
 ### Inside `py_exec` (48 Built-in Globals)
 

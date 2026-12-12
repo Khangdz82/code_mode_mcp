@@ -184,10 +184,10 @@ fn _nx_scrub_ansi_cr(raw: str) -> str {
     }
 }
 
-// Native AVX2 post-filter pipeline for ANY step: `pick` (JSON), `filter` (regex), `head_lines`, `tail_lines`, `count_only`
+// Native AVX2 post-filter pipeline for ANY step: `pick` (JSON), `filter` (regex), `dedup_lines`, `head_lines`, `tail_lines`, `count_only`
 fn _nx_postprocess_step(step_j: str, ok_s: bool, raw_out: str, fuel_p: i64) -> str {
     if not ok_s { return raw_out }
-    if str_find(step_j, "\"pick\"", 0) < 0 and str_find(step_j, "\"filter\"", 0) < 0 and str_find(step_j, "\"head_lines\"", 0) < 0 and str_find(step_j, "\"tail_lines\"", 0) < 0 and str_find(step_j, "\"count_only\"", 0) < 0 {
+    if str_find(step_j, "\"pick\"", 0) < 0 and str_find(step_j, "\"filter\"", 0) < 0 and str_find(step_j, "\"dedup_lines\"", 0) < 0 and str_find(step_j, "\"head_lines\"", 0) < 0 and str_find(step_j, "\"tail_lines\"", 0) < 0 and str_find(step_j, "\"count_only\"", 0) < 0 {
         return raw_out
     }
     mut cur := raw_out
@@ -254,6 +254,60 @@ fn _nx_postprocess_step(step_j: str, ok_s: bool, raw_out: str, fuel_p: i64) -> s
         } else {
             rxp_free(move plan)
         }
+    }
+
+    if jx_obj_get_bool(step_j, "dedup_lines", false) and str_len(cur) > 0 {
+        mut uniq := svec_new(32, 2048)
+        mut cnts := ibuf_new(1024)
+        mut cap_c := 1024
+        mut pos := 0
+        cn := str_len(cur)
+        while pos < cn {
+            nl := str_find_byte(cur, 10, pos)
+            le := if nl < 0 { cn } else { nl }
+            mut ce := le
+            if ce > pos and str_byte(cur, ce - 1) == 13 { ce -= 1 }
+            ln := "" + str_slice(cur, pos, ce)
+            mut fi := -1
+            mut ui := 0
+            uc := svec_len(uniq)
+            while ui < uc {
+                if str_eq(svec_get(uniq, ui), ln) { fi = ui; break }
+                ui += 1
+            }
+            if fi >= 0 {
+                ibuf_set(cnts, fi, ibuf_get(cnts, fi) + 1)
+            } else {
+                if uc >= cap_c {
+                    nc := cap_c * 2
+                    nc_buf := ibuf_new(nc)
+                    mut ci := 0
+                    while ci < uc { ibuf_push(nc_buf, ibuf_get(cnts, ci)); ci += 1 }
+                    buf_free(move cnts)
+                    cnts = nc_buf
+                    cap_c = nc
+                }
+                svec_push(mut uniq, ln)
+                ibuf_push(cnts, 1)
+            }
+            if nl < 0 { break }
+            pos = nl + 1
+        }
+        mut ddb := db_new(str_len(cur) / 2 + 128)
+        mut ui := 0
+        uc := svec_len(uniq)
+        while ui < uc {
+            if ui > 0 { db_push_byte(mut ddb, 10) }
+            c_i := ibuf_get(cnts, ui)
+            if c_i > 1 {
+                db_push_str(mut ddb, f"[x{c_i}] ")
+            }
+            db_push_str(mut ddb, svec_get(uniq, ui))
+            ui += 1
+        }
+        buf_free(move cnts)
+        svec_free(move uniq)
+        cur = db_take_str(move ddb)
     }
 
     hl := jx_obj_get_i64(step_j, "head_lines", 0)
@@ -402,7 +456,7 @@ fn _nx_html_to_text(raw: str) -> str {
 }
 
 fn _nx_is_readonly_op(op: str) -> bool {
-    return str_eq(op, "read") or str_eq(op, "read_many") or str_eq(op, "read_symbol") or str_eq(op, "trace_symbol") or str_eq(op, "repo_map") or str_eq(op, "head") or str_eq(op, "tail") or str_eq(op, "stat") or str_eq(op, "diff") or str_eq(op, "glob") or str_eq(op, "grep") or str_eq(op, "find_symbols") or str_eq(op, "ls") or str_eq(op, "tree") or str_eq(op, "fetch")
+    return str_eq(op, "read") or str_eq(op, "read_many") or str_eq(op, "read_symbol") or str_eq(op, "trace_symbol") or str_eq(op, "repo_map") or str_eq(op, "head") or str_eq(op, "tail") or str_eq(op, "stat") or str_eq(op, "wc") or str_eq(op, "hash_file") or str_eq(op, "read_csv") or str_eq(op, "diff") or str_eq(op, "glob") or str_eq(op, "grep") or str_eq(op, "find_symbols") or str_eq(op, "ls") or str_eq(op, "tree") or str_eq(op, "fetch")
 }
 
 fn _nx_is_heavy_ro_op(op: str) -> bool {
@@ -751,7 +805,7 @@ fn _nx_run_ro_step_sc(api: PxApi, sc: i64, base_cwd: str, op: str, step_j: str, 
         p := jx_obj_get_str(step_j, "path")
         if str_len(p) == 0 { return (false, op, "Missing 'path'") }
         full := _nx_resolve(base_cwd, p)
-        mc := jx_obj_get_i64(step_j, "max_chars", step_cap)
+        mc := jx_obj_get_i64(step_j, "max_chars", if step_cap < 4194304 { 4194304 } else { step_cap })
         r_raw := jx_obj_get_raw(step_j, "ranges")
         if str_len(r_raw) > 0 and not str_eq(r_raw, "null") {
             mut specs := svec_new(8, 128)
@@ -823,6 +877,43 @@ fn _nx_run_ro_step_sc(api: PxApi, sc: i64, base_cwd: str, op: str, step_j: str, 
         num := jx_obj_get_bool(step_j, "numbered", false)
         on_err := jx_obj_get_str(step_j, "on_error")
         ic := svec_len(items)
+
+        // Optional `symbols`/`symbol`: extract ONLY target function/class bodies across N files (-95% tokens!)
+        mut rm_syms := svec_new(4, 128)
+        rm_sarr := jx_obj_get_raw(step_j, "symbols")
+        if str_len(rm_sarr) >= 2 and str_byte(rm_sarr, 0) == 91 {
+            mut rsi := jx_arr_items(rm_sarr)
+            mut rsk := 0
+            while rsk < svec_len(rsi) {
+                sv := _nx_trim(jx_unquote(svec_get(rsi, rsk)))
+                if str_len(sv) > 0 { svec_push(mut rm_syms, "" + sv) }
+                rsk += 1
+            }
+            svec_free(move rsi)
+        } else {
+            rs1 := jx_obj_get_str(step_j, "symbol")
+            if str_len(rs1) > 0 { svec_push(mut rm_syms, rs1) }
+        }
+        if svec_len(rm_syms) > 0 {
+            mut sdb := db_new(ic * 512 + 128)
+            mut si := 0
+            while si < ic {
+                rp := svec_get(items, si)
+                full := _nx_resolve(base_cwd, rp)
+                (ok_sym, txt_sym) := ff_read_symbol_sc(api, sc, full, rm_syms, jx_obj_get_bool(step_j, "numbered", true), step_cap)
+                if ok_sym and str_len(txt_sym) > 0 {
+                    if sdb.len > 0 { db_push_byte(mut sdb, 10) }
+                    db_push_str(mut sdb, f"-- {rp} --\n")
+                    db_push_str(mut sdb, txt_sym)
+                }
+                si += 1
+            }
+            svec_free(move rm_syms)
+            svec_free(move items)
+            return (true, op, if sdb.len > 0 { db_take_str(move sdb) } else { "(no matching symbols)" })
+        }
+        svec_free(move rm_syms)
+
         mut db := db_new(ic * 512 + 128)
         mut all_ok := true
 
@@ -930,6 +1021,30 @@ fn _nx_run_ro_step_sc(api: PxApi, sc: i64, base_cwd: str, op: str, step_j: str, 
         return (true, op, ff_stat_sc(api, sc, full))
     }
 
+    if str_eq(op, "wc") {
+        p := jx_obj_get_str(step_j, "path")
+        if str_len(p) == 0 { return (false, op, "Missing 'path'") }
+        (ok_w, out_w) := ff_wc_sc(api, sc, _nx_resolve(base_cwd, p))
+        return (ok_w, op, out_w)
+    }
+
+    if str_eq(op, "hash_file") {
+        p := jx_obj_get_str(step_j, "path")
+        if str_len(p) == 0 { return (false, op, "Missing 'path'") }
+        (ok_h, out_h) := ff_hash_sha256_sc(api, sc, _nx_resolve(base_cwd, p))
+        return (ok_h, op, out_h)
+    }
+
+    if str_eq(op, "read_csv") {
+        p := jx_obj_get_str(step_j, "path")
+        if str_len(p) == 0 { return (false, op, "Missing 'path'") }
+        ds := jx_obj_get_str(step_j, "delimiter")
+        delim := if str_len(ds) > 0 { str_byte(ds, 0) } else { 44 }
+        lim := jx_obj_get_i64(step_j, "limit", 500)
+        (ok_c, out_c) := ff_read_csv_json_sc(api, sc, _nx_resolve(base_cwd, p), delim, lim)
+        return (ok_c, op, out_c)
+    }
+
     if str_eq(op, "diff") {
         mut a := jx_obj_get_str(step_j, "a")
         mut b := jx_obj_get_str(step_j, "b")
@@ -940,8 +1055,12 @@ fn _nx_run_ro_step_sc(api: PxApi, sc: i64, base_cwd: str, op: str, step_j: str, 
         if is_files {
             lbl_a = a
             lbl_b = b
-            a = ff_read_slice_sc(api, sc, _nx_resolve(base_cwd, a), 1, 0, false, 33554432) or return (false, op, f"Cannot read: {a}")
-            b = ff_read_slice_sc(api, sc, _nx_resolve(base_cwd, b), 1, 0, false, 33554432) or return (false, op, f"Cannot read: {b}")
+            fa := _nx_resolve(base_cwd, a)
+            fb := _nx_resolve(base_cwd, b)
+            (ok_eq, is_eq) := ff_files_identical_sc(api, sc, fa, fb)
+            if ok_eq and is_eq { return (true, op, "") }
+            a = ff_read_slice_sc(api, sc, fa, 1, 0, false, 33554432) or return (false, op, f"Cannot read: {a}")
+            b = ff_read_slice_sc(api, sc, fb, 1, 0, false, 33554432) or return (false, op, f"Cannot read: {b}")
         }
         if str_eq(a, b) { return (true, op, "") }
         return (true, op, diff_unified(a, b, lbl_a, lbl_b, ctx))
@@ -1135,7 +1254,17 @@ fn _nx_format_mcp_search_compact(raw_json: str) -> str {
 fn _nx_split_srv_tool(step_j: str) -> (str, str) {
     mut srv := jx_obj_get_str(step_j, "server")
     mut tl := jx_obj_get_str(step_j, "tool")
-    if str_len(tl) == 0 {
+    if str_len(srv) == 0 {
+        tgt := jx_obj_get_str(step_j, "target")
+        if str_len(tgt) > 0 { srv = tgt }
+    }
+    if str_len(srv) == 0 and str_len(tl) > 0 {
+        sl := str_find_byte(tl, 47, 0)
+        if sl >= 0 {
+            srv = "" + str_slice(tl, 0, sl)
+            tl = "" + str_slice(tl, sl + 1, str_len(tl))
+        }
+    } else if str_len(tl) == 0 and str_len(srv) > 0 {
         sl := str_find_byte(srv, 47, 0)
         if sl >= 0 {
             tl = "" + str_slice(srv, sl + 1, str_len(srv))
@@ -1143,6 +1272,43 @@ fn _nx_split_srv_tool(step_j: str) -> (str, str) {
         }
     }
     return (srv, tl)
+}
+
+// Parallel `sh_many` worker (`jctx`: [0]=c_ptrs, [1]=c_lens, [2]=cwd_p, [3]=cwd_l, [4]=to_ms, [5]=raw_ansi, [6]=slots(i64[n*3]: ok,ptr,len))
+fn _nx_sh_many_worker(warg: i64) -> i64 {
+    unsafe {
+        jctx := ptr_read_i64(warg, 3)
+        c_ptrs := ptr_read_i64(jctx, 0)
+        c_lens := ptr_read_i64(jctx, 1)
+        cwd_s := _nx_raw_to_str(ptr_read_i64(jctx, 2), ptr_read_i64(jctx, 3))
+        to_ms := ptr_read_i64(jctx, 4)
+        raw_a := ptr_read_i64(jctx, 5) != 0
+        slots := ptr_read_i64(jctx, 6)
+        while true {
+            idx := par_claim_item(warg)
+            if idx < 0 { break }
+            cmd := _nx_raw_to_str(ptr_read_i64(c_ptrs, idx), ptr_read_i64(c_lens, idx))
+            sr := tk_sh(cmd, cwd_s, to_ms)
+            mut db := db_new(str_len(sr.stdout) + str_len(sr.stderr) + 64)
+            if sr.exit_code != 0 or sr.timed_out {
+                db_push_str(mut db, f"[rc={sr.exit_code}")
+                if sr.timed_out { db_push_str(mut db, " TIMEOUT") }
+                db_push_str(mut db, "]\n")
+            }
+            so := if raw_a { sr.stdout } else { _nx_scrub_ansi_cr(sr.stdout) }
+            se := if raw_a { sr.stderr } else { _nx_scrub_ansi_cr(sr.stderr) }
+            if str_len(so) > 0 { db_push_str(mut db, so) }
+            if str_len(se) > 0 {
+                if db.len > 0 { db_push_str(mut db, "\n[stderr]\n") }
+                db_push_str(mut db, se)
+            }
+            (op, ol) := _nx_str_to_raw(db_take_str(move db))
+            ptr_write_i64(slots, idx * 3, if sr.ok_flag { 1 } else { 0 })
+            ptr_write_i64(slots, idx * 3 + 1, op)
+            ptr_write_i64(slots, idx * 3 + 2, ol)
+        }
+        return 0
+    }
 }
 
 fn _nx_rem_s(t_deadline: i64, req_s: i64, max_s: i64) -> i64 {
@@ -1291,7 +1457,8 @@ fn _nx_run_step(mut hub: HbHub, ostore: OutStore, base_cwd: str, step_j: str, st
         ra := jx_obj_get_bool(step_j, "replace_all", false)
         ec := jx_obj_get_i64(step_j, "expected_count", -1)
         sd := jx_obj_get_bool(step_j, "show_diff", false)
-        (ok_e, msg_e) := ff_edit_sc(hub.api, wf_main_scratch(hub.api), full, old_s, new_s, ra, ec, sd)
+        dr := jx_obj_get_bool(step_j, "dry_run", false)
+        (ok_e, msg_e) := ff_edit_sc(hub.api, wf_main_scratch(hub.api), full, old_s, new_s, ra, ec, sd, dr)
         return (ok_e, op, msg_e)
     }
 
@@ -1301,8 +1468,43 @@ fn _nx_run_step(mut hub: HbHub, ostore: OutStore, base_cwd: str, step_j: str, st
         if str_len(p) == 0 or str_len(edits_j) < 2 { return (false, op, "Missing 'path' or 'edits'") }
         full := _nx_resolve(base_cwd, p)
         sd := jx_obj_get_bool(step_j, "show_diff", false)
-        (ok_m, msg_m) := ff_multi_edit_sc(hub.api, wf_main_scratch(hub.api), full, edits_j, sd)
+        dr := jx_obj_get_bool(step_j, "dry_run", false)
+        (ok_m, msg_m) := ff_multi_edit_sc(hub.api, wf_main_scratch(hub.api), full, edits_j, sd, dr)
         return (ok_m, op, msg_m)
+    }
+
+    if str_eq(op, "search_replace") {
+        old_s := jx_obj_get_str(step_j, "old")
+        new_s := jx_obj_get_str(step_j, "new")
+        if str_len(old_s) == 0 { return (false, op, "Missing 'old'") }
+        root := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "path"))
+        gf := jx_obj_get_str(step_j, "glob_filter")
+        inc_h := jx_obj_get_bool(step_j, "include_hidden", false)
+        dr := jx_obj_get_bool(step_j, "dry_run", false)
+        mf := jx_obj_get_i64(step_j, "max_files", 500)
+        (ok_sr, out_sr) := ff_search_replace_sc(hub.api, sc_main, root, old_s, new_s, gf, inc_h, dr, mf)
+        return (ok_sr, op, _nx_postprocess_step(step_j, ok_sr, out_sr, fuel_p))
+    }
+
+    if str_eq(op, "edit_many") {
+        files_j := jx_obj_get_raw(step_j, "files")
+        if str_len(files_j) < 2 { return (false, op, "Missing 'files' array") }
+        sd := jx_obj_get_bool(step_j, "show_diff", false)
+        dr := jx_obj_get_bool(step_j, "dry_run", false)
+        (ok_em, out_em) := ff_edit_many_sc(hub.api, sc_main, base_cwd, files_j, sd, dr)
+        return (ok_em, op, _nx_postprocess_step(step_j, ok_em, out_em, fuel_p))
+    }
+
+    if str_eq(op, "sqlite_query") {
+        p := jx_obj_get_str(step_j, "path")
+        sql_s := jx_obj_get_str(step_j, "sql")
+        if str_len(p) == 0 or str_len(sql_s) == 0 { return (false, op, "Missing 'path' or 'sql'") }
+        dbp := if str_eq(p, ":memory:") { p } else { _nx_resolve(base_cwd, p) }
+        params_r := jx_obj_get_raw(step_j, "params")
+        wo := jx_obj_get_bool(step_j, "write", false)
+        lim := jx_obj_get_i64(step_j, "limit", 500)
+        (ok_sq, out_sq) := ff_sqlite_query_sc(dbp, sql_s, params_r, wo, lim)
+        return (ok_sq, op, _nx_postprocess_step(step_j, ok_sq, out_sq, fuel_p))
     }
 
     if str_eq(op, "mkdir") {
@@ -1380,6 +1582,57 @@ fn _nx_run_step(mut hub: HbHub, ostore: OutStore, base_cwd: str, step_j: str, st
         return (ok_step, op, _nx_postprocess_step(step_j, ok_step, out_txt, fuel_p))
     }
 
+    if str_eq(op, "sh_many") {
+        carr := jx_obj_get_raw(step_j, "cmds")
+        if str_len(carr) < 2 or str_byte(carr, 0) != 91 { return (false, op, "Missing 'cmds' array") }
+        mut cmds := jx_arr_items(carr)
+        cc := svec_len(cmds)
+        if cc == 0 { svec_free(move cmds); return (true, op, "(no cmds)") }
+        scwd := _nx_resolve(base_cwd, jx_obj_get_str(step_j, "cwd"))
+        to_ms := _nx_rem_s(t_deadline, jx_obj_get_i64(step_j, "timeout", 30), 120) * 1000
+        raw_ansi := jx_obj_get_bool(step_j, "raw_ansi", false)
+        chk := jx_obj_get_bool(step_j, "check", false)
+        mut unq := svec_new(cc, cc * 48)
+        mut ci := 0
+        while ci < cc { svec_push(mut unq, jx_unquote(svec_get(cmds, ci))); ci += 1 }
+        svec_free(move cmds)
+        mut out := db_new(cc * 256 + 64)
+        mut ok_all := true
+        unsafe {
+            c_ptrs := mem_alloc_aligned(cc * 8)
+            c_lens := mem_alloc_aligned(cc * 8)
+            slots := mem_alloc_aligned(cc * 3 * 8)
+            mem_set(slots, 0, cc * 3 * 8)
+            ci = 0
+            while ci < cc {
+                cs := svec_get(unq, ci)
+                ptr_write_i64(c_ptrs, ci, cs as i64)
+                ptr_write_i64(c_lens, ci, str_len(cs))
+                ci += 1
+            }
+            jctx := mem_alloc_aligned(56)
+            ptr_write_i64(jctx, 0, c_ptrs); ptr_write_i64(jctx, 1, c_lens)
+            ptr_write_i64(jctx, 2, scwd as i64); ptr_write_i64(jctx, 3, str_len(scwd))
+            ptr_write_i64(jctx, 4, to_ms); ptr_write_i64(jctx, 5, if raw_ansi { 1 } else { 0 }); ptr_write_i64(jctx, 6, slots)
+            _ := par_dispatch(hub.api, sc_main, fn_addr(_nx_sh_many_worker), jctx, cc)
+            ci = 0
+            while ci < cc {
+                ok_c := ptr_read_i64(slots, ci * 3) != 0
+                if chk and not ok_c { ok_all = false }
+                rp := ptr_read_i64(slots, ci * 3 + 1)
+                rl := ptr_read_i64(slots, ci * 3 + 2)
+                if ci > 0 { db_push_byte(mut out, 10) }
+                db_push_str(mut out, f"-- [{ci}] {svec_get(unq, ci)} --\n")
+                if rl > 0 and rp != 0 { db_push_raw(mut out, rp, rl) }
+                if rp != 0 { mem_free_aligned(rp) }
+                ci += 1
+            }
+            mem_free_aligned(jctx); mem_free_aligned(slots); mem_free_aligned(c_lens); mem_free_aligned(c_ptrs)
+        }
+        svec_free(move unq)
+        return (ok_all, op, _nx_postprocess_step(step_j, ok_all, db_take_str(move out), fuel_p))
+    }
+
     if str_eq(op, "mcp_servers") {
         return (true, op, jx_minify(hb_servers_json(hub)))
     }
@@ -1431,6 +1684,125 @@ fn _nx_run_step(mut hub: HbHub, ostore: OutStore, base_cwd: str, step_j: str, st
             return (false, op, f"{emsg}{hint}")
         }
         return (true, op, _nx_postprocess_step(step_j, true, res, fuel_p))
+    }
+
+    if str_eq(op, "mcp_parallel") {
+        carr := jx_obj_get_raw(step_j, "calls")
+        if str_len(carr) < 2 or str_byte(carr, 0) != 91 { return (false, op, "Missing 'calls' array") }
+        mut items := jx_arr_items(carr)
+        nc := svec_len(items)
+        if nc == 0 { svec_free(move items); return (true, op, "[]") }
+        to_s := _nx_rem_s(t_deadline, jx_obj_get_i64(step_j, "timeout", 60), 120)
+        mut srvs := svec_new(nc, nc * 32)
+        mut tls := svec_new(nc, nc * 32)
+        mut args_v := svec_new(nc, nc * 64)
+        mut sidxs := ibuf_new(nc)
+        mut done := ibuf_new(nc)
+        mut res_ptrs := ibuf_new(nc)
+        mut res_lens := ibuf_new(nc)
+        mut ci := 0
+        while ci < nc {
+            it := svec_get(items, ci)
+            (sv, tl) := _nx_split_srv_tool(it)
+            aj := jx_obj_get_raw(it, "arguments")
+            svec_push(mut srvs, sv)
+            svec_push(mut tls, tl)
+            svec_push(mut args_v, if str_len(aj) > 0 and not str_eq(aj, "null") { aj } else { "{}" })
+            ibuf_push(sidxs, if str_len(sv) > 0 and str_len(tl) > 0 { hb_find_stdio_server(hub, sv) } else { -1 })
+            ibuf_push(done, 0)
+            ibuf_push(res_ptrs, 0)
+            ibuf_push(res_lens, 0)
+            ci += 1
+        }
+        svec_free(move items)
+        mut all_ok := true
+        ci = 0
+        while ci < nc {
+            if ibuf_get(done, ci) != 0 { ci += 1; continue }
+            si := ibuf_get(sidxs, ci)
+            if si >= 0 {
+                mut batch_idx := ibuf_new(32)
+                mut b_tls := svec_new(32, 1024)
+                mut b_args := svec_new(32, 2048)
+                mut j := ci
+                while j < nc and ibuf_len(batch_idx) < 32 {
+                    if ibuf_get(done, j) == 0 and ibuf_get(sidxs, j) == si {
+                        ibuf_push(batch_idx, j)
+                        svec_push(mut b_tls, "" + svec_get(tls, j))
+                        svec_push(mut b_args, "" + svec_get(args_v, j))
+                        ibuf_set(done, j, 1)
+                    }
+                    j += 1
+                }
+                mut b_res := hb_call_batch_stdio(mut hub, si, b_tls, b_args, to_s)
+                mut bk := 0
+                while bk < ibuf_len(batch_idx) {
+                    orig := ibuf_get(batch_idx, bk)
+                    mut rv := if bk < svec_len(b_res) { "" + svec_get(b_res, bk) } else { "{\"error\":\"call failed\"}" }
+                    if str_len(rv) >= 10 and str_eq(str_slice(rv, 0, 10), "__ISERR__:") {
+                        all_ok = false
+                        mut edb := db_new(str_len(rv) + 24)
+                        db_push_str(mut edb, "{\"error\":\"")
+                        jx_push_escaped(mut edb, str_slice(rv, 10, str_len(rv)))
+                        db_push_str(mut edb, "\"}")
+                        rv = db_take_str(move edb)
+                    }
+                    unsafe {
+                        (rp, rl) := _nx_str_to_raw(rv)
+                        ibuf_set(res_ptrs, orig, rp)
+                        ibuf_set(res_lens, orig, rl)
+                    }
+                    bk += 1
+                }
+                svec_free(move b_res); svec_free(move b_tls); svec_free(move b_args); buf_free(move batch_idx)
+            } else {
+                ibuf_set(done, ci, 1)
+                sv := svec_get(srvs, ci)
+                tl := svec_get(tls, ci)
+                aj := svec_get(args_v, ci)
+                mut rv := hb_call_tool_raw(mut hub, sv, tl, aj, to_s) or "__ERR_CALL__"
+                if str_eq(rv, "__ERR_CALL__") { all_ok = false; rv = "{\"error\":\"call failed\"}" }
+                else if str_len(rv) >= 10 and str_eq(str_slice(rv, 0, 10), "__ISERR__:") {
+                    all_ok = false
+                    mut edb := db_new(str_len(rv) + 24)
+                    db_push_str(mut edb, "{\"error\":\"")
+                    jx_push_escaped(mut edb, str_slice(rv, 10, str_len(rv)))
+                    db_push_str(mut edb, "\"}")
+                    rv = db_take_str(move edb)
+                }
+                unsafe {
+                    (rp, rl) := _nx_str_to_raw(rv)
+                    ibuf_set(res_ptrs, ci, rp)
+                    ibuf_set(res_lens, ci, rl)
+                }
+            }
+            ci += 1
+        }
+        mut out := db_new(nc * 128 + 64)
+        db_push_byte(mut out, 91)
+        ci = 0
+        while ci < nc {
+            if ci > 0 { db_push_byte(mut out, 44) }
+            rp := ibuf_get(res_ptrs, ci)
+            rl := ibuf_get(res_lens, ci)
+            if rp != 0 and rl > 0 {
+                unsafe {
+                    rstr := _nx_raw_to_str(rp, rl)
+                    p0 := jx_skip_ws(rstr, 0)
+                    is_json := p0 < str_len(rstr) and (str_byte(rstr, p0) == 123 or str_byte(rstr, p0) == 91)
+                    if is_json { db_push_str(mut out, rstr) }
+                    else { db_push_byte(mut out, 34); jx_push_escaped(mut out, rstr); db_push_byte(mut out, 34) }
+                    mem_free_aligned(rp)
+                }
+            } else {
+                db_push_str(mut out, "null")
+            }
+            ci += 1
+        }
+        db_push_byte(mut out, 93)
+        buf_free(move res_ptrs); buf_free(move res_lens); buf_free(move done); buf_free(move sidxs)
+        svec_free(move srvs); svec_free(move tls); svec_free(move args_v)
+        return (all_ok, op, _nx_postprocess_step(step_j, all_ok, db_take_str(move out), fuel_p))
     }
 
     return (false, op, f"Unknown ax_exec op '{op}'")

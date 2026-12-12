@@ -188,6 +188,42 @@ def test_core_repl():
             assert "=== [0]" not in axv_txt and "@deep.vyn:2-4 (function target_one)" in axv_txt, axv_txt
             assert "deep.vyn (5L): target_one, indented_skip" in axv_txt and "deep.vyn:2: fn target_one()" in axv_txt, axv_txt
 
+            # v3.4 token-saving & 1-request breakthroughs: search_replace (dry_run + apply), edit_many, dedup_lines, read_many(symbols), sh_many, hash_file/wc/read_csv/sqlite_query, Smart Spillover Error Digest!
+            ax34 = sess.ax_exec([
+                {"op": "create_file", "path": "sr1.py", "content": "def helper_v3():\n    return old_token + old_token\n"},
+                {"op": "create_file", "path": "sr2.py", "content": "def helper_v3():\n    return old_token\n"},
+                {"op": "search_replace", "path": ".", "glob_filter": "*.py", "old": "old_token", "new": "new_token", "dry_run": True},
+                {"op": "search_replace", "path": ".", "glob_filter": "*.py", "old": "old_token", "new": "new_token"},
+                {"op": "edit_many", "files": [
+                    {"path": "sr1.py", "old": "new_token + new_token", "new": "final_1"},
+                    {"path": "sr2.py", "edits": [{"old": "new_token", "new": "final_2"}]},
+                ]},
+                {"op": "read_many", "paths": ["sr1.py", "sr2.py"], "symbols": ["helper_v3"]},
+                {"op": "create_file", "path": "noisy.log", "content": ("WARN: deprecated\n" * 50) + "ERROR: boom at L51\n" + ("WARN: deprecated\n" * 50)},
+                {"op": "read", "path": "noisy.log", "dedup_lines": True},
+                {"op": "sh_many", "cmds": ["echo SM_1", "echo SM_2"]},
+                {"op": "wc", "path": "sr1.py"},
+                {"op": "hash_file", "path": "sr1.py"},
+                {"op": "create_file", "path": "t.csv", "content": "k,v\na,1\nb,2\n"},
+                {"op": "read_csv", "path": "t.csv"},
+                {"op": "sqlite_query", "path": "s.db", "sql": "CREATE TABLE t(x INTEGER)", "write": True},
+                {"op": "sqlite_query", "path": "s.db", "sql": "INSERT INTO t VALUES (?)", "params": [77], "write": True},
+                {"op": "sqlite_query", "path": "s.db", "sql": "SELECT x FROM t"},
+            ], cwd=ax_tmp)
+            t34 = ax34["result"]["content"][0]["text"]
+            assert ax34["result"]["isError"] is False, t34
+            assert "[dry_run] Total: 3 repl(s) in 2 file(s)" in t34 and "Total: 3 repl(s) in 2 file(s)" in t34, t34
+            assert "final_1" in t34 and "final_2" in t34 and "[x100] WARN: deprecated" in t34, t34
+            assert "SM_1" in t34 and "SM_2" in t34 and '"k":"a","v":"1"' in t34 and '[{"x":77}]' in t34, t34
+
+            # Smart Spillover Error Digest on huge read
+            big_l = [f"INFO line {i:04d} " + ("z" * 40) for i in range(400)]
+            big_l[199] = "ERROR: missing semicolon at main.vyn:200"
+            sess.ax_exec({"op": "create_file", "path": "big_err.log", "content": "\n".join(big_l)}, cwd=ax_tmp)
+            r_sp = sess.ax_exec({"op": "read", "path": "big_err.log"}, cwd=ax_tmp, max_output=2000)
+            t_sp = r_sp["result"]["content"][0]["text"]
+            assert r_sp["result"]["isError"] is False and "400L | 1 err@L200 | full=out_1: read_out" in t_sp, t_sp
+
         # Lazy Python worker startup + persistent REPL checks
         t0 = time.perf_counter()
         r1 = sess.py_exec("import os\nx = 41\nprint(os.getcwd())", cwd=BASE)
@@ -223,10 +259,10 @@ def test_core_repl():
         t_feat = r_feat["result"]["content"][0]["text"]
         assert r_feat["result"]["isError"] is False, t_feat[:300]
         assert "buf_ok" in t_feat
-        assert len(t_feat) <= 24100 and "[truncated " in t_feat and "L1099_" in t_feat.splitlines()[-1] and "[value] None" not in t_feat, t_feat[-200:]
-        # Zero-loss spillover verification: recover middle line L0500_ from out_1 without re-running py_exec!
-        assert "full=out_1: read_out" in t_feat, t_feat
-        r_spill = sess.ax_exec({"op": "read_out", "id": "out_1", "pattern": "L0500_"})
+        assert len(t_feat) <= 32200 and "[truncated " in t_feat and "L1099_" in t_feat.splitlines()[-1] and "[value] None" not in t_feat, t_feat[-200:]
+        # Zero-loss spillover verification: recover middle line L0500_ from out_2 without re-running py_exec!
+        assert "full=out_2: read_out" in t_feat, t_feat
+        r_spill = sess.ax_exec({"op": "read_out", "id": "out_2", "pattern": "L0500_"})
         assert r_spill["result"]["isError"] is False and "L0500_" in r_spill["result"]["content"][0]["text"], r_spill
 
         r_val = sess.py_exec("x + 1")
@@ -600,7 +636,11 @@ def test_cloudflare_mcp_hub():
             assert r_axm["result"]["isError"] is False and f'"pid":{pid_before}' in out_axm.replace(" ", "") and '"sum":50' in out_axm.replace(" ", ""), out_axm[:400]
             r_ax_srch = sess.ax_exec([{"op": "mcp_search", "query": "add"}, {"op": "mcp_describe", "target": "mock-srv/add_numbers"}])
             assert r_ax_srch["result"]["isError"] is False and "mock-srv/add_numbers(a: int" in r_ax_srch["result"]["content"][0]["text"]
-            print(f"ax_exec_mcp: 50_CALLS_MS={axm_ms:.1f}")
+            r_ax_par = sess.ax_exec({"op": "mcp_parallel", "calls": [{"target": "mock-srv/add_numbers", "arguments": {"a": i, "b": 2}} for i in range(20)]})
+            assert r_ax_par["result"]["isError"] is False
+            par_arr = json.loads(r_ax_par["result"]["content"][0]["text"])
+            assert len(par_arr) == 20 and par_arr[19]["sum"] == 21, par_arr[-1]
+            print(f"ax_exec_mcp: 50_CALLS_MS={axm_ms:.1f} | mcp_parallel_20=OK")
 
             r2 = sess.py_exec("print('PID_AFTER', mcp.mock_srv.add_numbers(a=1)['pid'])")
             out2 = r2["result"]["content"][0]["text"]

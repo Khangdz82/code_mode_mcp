@@ -15,6 +15,9 @@ use std::glob
 use std::regex
 use std::shutil
 use std::difflib
+use std::crypto
+use std::csv
+use std::sqlite
 use src_vyn::jsonx
 use src_vyn::proc
 use src_vyn::fast_rx
@@ -2260,8 +2263,8 @@ fn _ff_edit_diag_404(src: str, old_s: str) -> str {
     }
 }
 
-// 1-pass AVX2 safe atomic edit (rejects missing=404 or ambiguous=409 with smart line/context hints, atomic write, optional unified diff)
-fn ff_edit_sc(api: PxApi, sc: i64, full: str, old_s: str, new_s: str, replace_all: bool = false, expected_count: i64 = -1, show_diff: bool = false) -> (bool, str) {
+// 1-pass AVX2 safe atomic edit (rejects missing=404 or ambiguous=409 with smart line/context hints, atomic write, optional unified diff or dry_run)
+fn ff_edit_sc(api: PxApi, sc: i64, full: str, old_s: str, new_s: str, replace_all: bool = false, expected_count: i64 = -1, show_diff: bool = false, dry_run: bool = false) -> (bool, str) {
     before := _ff_read_exact_sc(api, sc, full, 33554432) or return (false, f"Edit failed (cannot read): {full}")
     (ec, after, repls) := _ff_apply_edit_avx2(before, old_s, new_s, replace_all, expected_count)
     if ec == 404 {
@@ -2273,6 +2276,12 @@ fn ff_edit_sc(api: PxApi, sc: i64, full: str, old_s: str, new_s: str, replace_al
         return (false, f"Edit failed (ambiguous/count mismatch, found {repls}): {full}{hint}")
     }
     if ec != 0 { return (false, f"Edit failed (invalid arguments): {full}") }
+    if dry_run {
+        if str_eq(before, after) { return (true, f"[dry_run] no changes in {full}") }
+        bn := path_basename(full)
+        d := diff_unified(before, after, "a/" + bn, "b/" + bn, 3)
+        return (true, f"[dry_run] {repls} replacement(s) in {full}\n{d}")
+    }
     if not ff_write_atomic_sc(api, sc, full, after) { return (false, f"Edit failed (atomic write error): {full}") }
     if show_diff {
         if str_eq(before, after) { return (true, "") }
@@ -2283,7 +2292,7 @@ fn ff_edit_sc(api: PxApi, sc: i64, full: str, old_s: str, new_s: str, replace_al
 }
 
 // Atomic all-or-nothing AVX2 multi-edit from JSON array `[{"old":"...","new":"...","replace_all":false,"expected_count":N}]`
-fn ff_multi_edit_sc(api: PxApi, sc: i64, full: str, edits_json: str, show_diff: bool = false) -> (bool, str) {
+fn ff_multi_edit_sc(api: PxApi, sc: i64, full: str, edits_json: str, show_diff: bool = false, dry_run: bool = false) -> (bool, str) {
     p0 := jx_skip_ws(edits_json, 0)
     if p0 >= str_len(edits_json) or str_byte(edits_json, p0) != 91 {
         return (false, f"multi_edit failed ('edits' must be a JSON array): {full}")
@@ -2321,6 +2330,12 @@ fn ff_multi_edit_sc(api: PxApi, sc: i64, full: str, edits_json: str, show_diff: 
         i += 1
     }
     svec_free(move items)
+    if dry_run {
+        if str_eq(before, cur_text) { return (true, f"[dry_run] no changes in {full}") }
+        bn := path_basename(full)
+        d := diff_unified(before, cur_text, "a/" + bn, "b/" + bn, 3)
+        return (true, f"[dry_run] {ic} edit(s), {total_repls} replacement(s) in {full}\n{d}")
+    }
     if not ff_write_atomic_sc(api, sc, full, cur_text) { return (false, f"multi_edit failed (atomic write error): {full}") }
     if show_diff {
         if str_eq(before, cur_text) { return (true, "") }
@@ -2376,7 +2391,7 @@ unsafe fn _ff_find_py_sym_end(fbuf: i64, total_nr: i64, decl_ls: i64, decl_le: i
         if in_triple == 0 and not is_blank and not is_cmt {
             if ind <= def_ind { break }
         }
-        if not is_blank {
+        if not is_blank and (in_triple != 0 or not is_cmt or ind > def_ind) {
             last_body_end = le
             last_body_lno = lno
         }
@@ -3066,4 +3081,404 @@ fn ff_trace_symbol_sc(
     svec_free(move ref_files)
     svec_free(move ref_lines)
     return (true, jx_truncate_utf8(db_take_str(move out), max_chars))
+}
+
+// --- v3.4.0 Request-Reduction & Native Data Ops (`search_replace`, `edit_many`, `wc`, `hash_file`, `read_csv`, `sqlite_query`) ---
+
+// 1-op multi-file AVX2 exact search & replace (atomic write per file, optional dry_run, compact 1-line/file summary!)
+fn ff_search_replace_sc(api: PxApi, sc: i64, root: str, old_s: str, new_s: str, glob_filter: str = "", include_hidden: bool = false, dry_run: bool = false, max_files: i64 = 500) -> (bool, str) {
+    if str_len(old_s) == 0 { return (false, "Missing 'old'") }
+    (ex, is_d, _, _, _) := ff_stat_fast(api, sc, root)
+    if not ex { return (false, f"Path not found: {root}") }
+    mut targets := svec_new(32, 1024)
+    if not is_d {
+        svec_push(mut targets, root)
+    } else {
+        // AVX2 multi-core files_only literal grep finds ONLY files containing `old_s` in ~1ms!
+        hit_txt := ff_grep_sc(api, sc, root, old_s, glob_filter, false, false, 0, max_files, true, include_hidden, false)
+        mut pos := 0
+        hn := str_len(hit_txt)
+        while pos < hn {
+            nl := str_find_byte(hit_txt, 10, pos)
+            le := if nl < 0 { hn } else { nl }
+            if le > pos {
+                rel := str_slice(hit_txt, pos, le)
+                svec_push(mut targets, "" + rel)
+            }
+            if nl < 0 { break }
+            pos = nl + 1
+        }
+    }
+    tc := svec_len(targets)
+    if tc == 0 {
+        svec_free(move targets)
+        return (true, "0 matches across 0 files")
+    }
+    mut out := db_new(tc * 64 + 128)
+    mut tot_repls := 0
+    mut tot_files := 0
+    mut i := 0
+    while i < tc {
+        rel := svec_get(targets, i)
+        full := if not is_d { root } else { path_join(root, rel) }
+        before := _ff_read_exact_sc(api, sc, full, 33554432) or ""
+        if str_len(before) > 0 {
+            (ec, after, rcnt) := _ff_apply_edit_avx2(before, old_s, new_s, true, -1)
+            if ec == 0 and rcnt > 0 {
+                if not dry_run {
+                    if not ff_write_atomic_sc(api, sc, full, after) {
+                        svec_free(move targets)
+                        db_free(move out)
+                        return (false, f"search_replace atomic write failed: {full}")
+                    }
+                }
+                if tot_files > 0 { db_push_byte(mut out, 10) }
+                db_push_str(mut out, if is_d { rel } else { path_basename(full) })
+                db_push_str(mut out, f": {rcnt} repl")
+                tot_repls += rcnt
+                tot_files += 1
+            }
+        }
+        i += 1
+    }
+    svec_free(move targets)
+    if tot_files > 0 { db_push_byte(mut out, 10) }
+    pfx := if dry_run { "[dry_run] " } else { "" }
+    db_push_str(mut out, f"{pfx}Total: {tot_repls} repl(s) in {tot_files} file(s)")
+    return (true, db_take_str(move out))
+}
+
+// 1-op multi-file batch editor: `[{"path":"a.py","old":"x","new":"y"},{"path":"b.py","edits":[...]}]`
+fn ff_edit_many_sc(api: PxApi, sc: i64, base_cwd: str, files_json: str, show_diff: bool = false, dry_run: bool = false) -> (bool, str) {
+    p0 := jx_skip_ws(files_json, 0)
+    if p0 >= str_len(files_json) or str_byte(files_json, p0) != 91 {
+        return (false, "edit_many failed: 'files' must be a JSON array")
+    }
+    mut items := jx_arr_items(files_json)
+    ic := svec_len(items)
+    if ic == 0 {
+        svec_free(move items)
+        return (true, "OK: 0 files")
+    }
+    mut out := db_new(ic * 96 + 128)
+    mut ok_all := true
+    mut i := 0
+    while i < ic {
+        it := svec_get(items, i)
+        rp := jx_obj_get_str(it, "path")
+        if str_len(rp) == 0 {
+            ok_all = false
+            if out.len > 0 { db_push_byte(mut out, 10) }
+            db_push_str(mut out, f"[{i}] ERROR: missing 'path'")
+            i += 1
+            continue
+        }
+        full := if (str_len(rp) >= 2 and str_byte(rp, 1) == 58) or str_byte(rp, 0) == 47 or str_byte(rp, 0) == 92 { rp } else { path_join(base_cwd, rp) }
+        ed_raw := jx_obj_get_raw(it, "edits")
+        mut ok_f := false
+        mut msg_f := ""
+        if str_len(ed_raw) >= 2 and str_byte(ed_raw, 0) == 91 {
+            (o1, m1) := ff_multi_edit_sc(api, sc, full, ed_raw, show_diff, dry_run)
+            ok_f = o1; msg_f = m1
+        } else {
+            old_s := jx_obj_get_str(it, "old")
+            new_s := jx_obj_get_str(it, "new")
+            ra := jx_obj_get_bool(it, "replace_all", false)
+            ec := jx_obj_get_i64(it, "expected_count", -1)
+            (o2, m2) := ff_edit_sc(api, sc, full, old_s, new_s, ra, ec, show_diff, dry_run)
+            ok_f = o2; msg_f = m2
+        }
+        if not ok_f { ok_all = false }
+        if out.len > 0 { db_push_byte(mut out, 10) }
+        db_push_str(mut out, msg_f)
+        i += 1
+    }
+    svec_free(move items)
+    return (ok_all, db_take_str(move out))
+}
+
+// Fast 256KB streaming file identity check (avoids loading huge files into RAM for `diff`!)
+fn ff_files_identical_sc(api: PxApi, sc: i64, fa: str, fb: str) -> (bool, bool) {
+    if str_eq(fa, fb) {
+        (ex, is_d, _, _, _) := ff_stat_fast(api, sc, fa)
+        return (ex and not is_d, ex and not is_d)
+    }
+    (ex1, d1, _, sz1, _) := ff_stat_fast(api, sc, fa)
+    (ex2, d2, _, sz2, _) := ff_stat_fast(api, sc, fb)
+    if not ex1 or d1 or not ex2 or d2 { return (false, false) }
+    if sz1 != sz2 { return (true, false) }
+    if sz1 == 0 { return (true, true) }
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        nread_box := ptr_read_i64(sc, 2)
+        wbuf := ptr_read_i64(sc, 4)
+        h1 := _ff_open_ro_raw(api, av, wbuf, fa as i64, str_len(fa))
+        if h1 == -1 or h1 == 0xFFFFFFFFFFFFFFFF { return (false, false) }
+        h2 := _ff_open_ro_raw(api, av, wbuf, fb as i64, str_len(fb))
+        if h2 == -1 or h2 == 0xFFFFFFFFFFFFFFFF {
+            ptr_write_i64(av, 0, h1); _ := c_call_v(api.f_close, 1, av)
+            return (false, false)
+        }
+        buf := wf_scratch_ensure_fbuf(sc, 524288)
+        if buf == 0 {
+            ptr_write_i64(av, 0, h1); _ := c_call_v(api.f_close, 1, av)
+            ptr_write_i64(av, 0, h2); _ := c_call_v(api.f_close, 1, av)
+            return (false, false)
+        }
+        b1 := buf
+        b2 := buf + 262144
+        mut eq := true
+        mut rem := sz1
+        while rem > 0 {
+            req := if rem > 262144 { 262144 } else { rem }
+            ptr_write_i64(nread_box, 0, 0)
+            ptr_write_i64(av, 0, h1); ptr_write_i64(av, 1, b1); ptr_write_i64(av, 2, req); ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+            if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { eq = false; break }
+            n1 := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+            ptr_write_i64(nread_box, 0, 0)
+            ptr_write_i64(av, 0, h2); ptr_write_i64(av, 1, b2); ptr_write_i64(av, 2, req); ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+            if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { eq = false; break }
+            n2 := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+            if n1 != n2 or n1 <= 0 { eq = false; break }
+            mut off := 0
+            while off + 32 <= n1 {
+                if ptr_read_i64(b1 + off, 0) != ptr_read_i64(b2 + off, 0) or ptr_read_i64(b1 + off, 1) != ptr_read_i64(b2 + off, 1) or ptr_read_i64(b1 + off, 2) != ptr_read_i64(b2 + off, 2) or ptr_read_i64(b1 + off, 3) != ptr_read_i64(b2 + off, 3) {
+                    eq = false; break
+                }
+                off += 32
+            }
+            if not eq { break }
+            while off < n1 {
+                if ptr_read_u8(b1, off) != ptr_read_u8(b2, off) { eq = false; break }
+                off += 1
+            }
+            if not eq { break }
+            rem -= n1
+        }
+        ptr_write_i64(av, 0, h1); _ := c_call_v(api.f_close, 1, av)
+        ptr_write_i64(av, 0, h2); _ := c_call_v(api.f_close, 1, av)
+        return (true, eq)
+    }
+}
+
+// Fast AVX2 line & byte counter (`wc`)
+fn ff_wc_sc(api: PxApi, sc: i64, full: str) -> (bool, str) {
+    (ex, is_d, _, fsz, _) := ff_stat_fast(api, sc, full)
+    if not ex or is_d { return (false, f"wc failed: {full}") }
+    if fsz == 0 { return (true, f"0 lines 0 bytes {full}") }
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        nread_box := ptr_read_i64(sc, 2)
+        wbuf := ptr_read_i64(sc, 4)
+        hf := _ff_open_ro_raw(api, av, wbuf, full as i64, str_len(full))
+        if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return (false, f"wc failed: {full}") }
+        buf := wf_scratch_ensure_fbuf(sc, 262144)
+        mut lines := 0
+        mut last_b := 10
+        while true {
+            ptr_write_i64(nread_box, 0, 0)
+            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, buf); ptr_write_i64(av, 2, 262144)
+            ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+            if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+            nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+            if nr <= 0 { break }
+            lines += rxp_count_nl_avx2(buf, 0, nr)
+            last_b = ptr_read_u8(buf, nr - 1)
+        }
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        if last_b != 10 { lines += 1 }
+        return (true, f"{lines} lines {fsz} bytes {full}")
+    }
+}
+
+// Streaming hardware register-resident x86-64 SHA-256 (constant 256KB RAM even on multi-GB files, 100% FIPS 180-4!)
+fn ff_hash_sha256_sc(api: PxApi, sc: i64, full: str) -> (bool, str) {
+    (ex, is_d, _, fsz, _) := ff_stat_fast(api, sc, full)
+    if not ex or is_d { return (false, f"hash_file failed: {full}") }
+    if fsz == 0 { unsafe { return (true, sha256_hw_ptr_hex(0, 0)) } }
+    unsafe {
+        av := ptr_read_i64(sc, 0)
+        nread_box := ptr_read_i64(sc, 2)
+        wbuf := ptr_read_i64(sc, 4)
+        hf := _ff_open_ro_raw(api, av, wbuf, full as i64, str_len(full))
+        if hf == -1 or hf == 0xFFFFFFFFFFFFFFFF { return (false, f"hash_file failed: {full}") }
+        chunk_cap := 262144
+        buf := wf_scratch_ensure_fbuf(sc, chunk_cap + 128)
+        h := mem_alloc_aligned(32)
+        pad := mem_alloc_aligned(128)
+        if buf == 0 or h == 0 or pad == 0 {
+            if h != 0 { mem_free_aligned(h) }
+            if pad != 0 { mem_free_aligned(pad) }
+            ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+            return (false, f"hash_file failed: {full}")
+        }
+        ptr_write_u32(h, 0, 0x6a09e667); ptr_write_u32(h, 1, 0xbb67ae85)
+        ptr_write_u32(h, 2, 0x3c6ef372); ptr_write_u32(h, 3, 0xa54ff53a)
+        ptr_write_u32(h, 4, 0x510e527f); ptr_write_u32(h, 5, 0x9b05688c)
+        ptr_write_u32(h, 6, 0x1f83d9ab); ptr_write_u32(h, 7, 0x5be0cd19)
+        mut total_bytes := 0
+        mut carry := 0
+        while true {
+            ptr_write_i64(nread_box, 0, 0)
+            ptr_write_i64(av, 0, hf); ptr_write_i64(av, 1, buf + carry); ptr_write_i64(av, 2, chunk_cap)
+            ptr_write_i64(av, 3, nread_box); ptr_write_i64(av, 4, 0)
+            if (c_call_v(api.f_rf, 5, av) & 0xFFFFFFFF) == 0 { break }
+            nr := ptr_read_i64(nread_box, 0) & 0xFFFFFFFF
+            if nr <= 0 { break }
+            total_bytes += nr
+            avail := carry + nr
+            nblocks := avail >> 6
+            if nblocks > 0 {
+                sha256_compress_blocks(h, buf, nblocks)
+                done_b := nblocks << 6
+                carry = avail - done_b
+                if carry > 0 { _ := mem_copy(buf, buf + done_b, carry) }
+            } else {
+                carry = avail
+            }
+        }
+        ptr_write_i64(av, 0, hf); _ := c_call_v(api.f_close, 1, av)
+        mem_set(pad, 0, 128)
+        if carry > 0 { _ := mem_copy(pad, buf, carry) }
+        ptr_write_u8(pad, carry, 0x80)
+        pad_len := if carry >= 56 { 128 } else { 64 }
+        ptr_write_u32(pad, (pad_len - 8) / 4, bswap32(ushr64(total_bytes, 29) & 0xFFFFFFFF))
+        ptr_write_u32(pad, (pad_len - 4) / 4, bswap32((total_bytes << 3) & 0xFFFFFFFF))
+        sha256_compress_block(h, pad)
+        if pad_len == 128 { sha256_compress_block(h, pad + 64) }
+        out := buf_new(64)
+        mut i := 0
+        while i < 8 { sha256_hex_append(out, ptr_read_u32(h, i)); i += 1 }
+        res := "" + buf_slice_str(out, 0, 64)
+        buf_free(move out)
+        mem_set(pad, 0, 128); mem_free_aligned(pad)
+        mem_set(h, 0, 32); mem_free_aligned(h)
+        return (true, res)
+    }
+}
+
+// Zero-Python RFC-4180 CSV/TSV -> compact JSON array (`std::csv`)
+fn ff_read_csv_json_sc(api: PxApi, sc: i64, full: str, delim: i64 = 44, limit: i64 = 500) -> (bool, str) {
+    raw := _ff_read_exact_sc(api, sc, full, 16777216) or return (false, f"read_csv failed: {full}")
+    if str_len(raw) == 0 { return (true, "[]") }
+    mut tbl := csv_parse(raw, delim)
+    if tbl.row_count <= 1 or tbl.col_count <= 0 { csv_free(move tbl); return (true, "[]") }
+    mut hdrs := svec_new(tbl.col_count + 2, 256)
+    mut c := 0
+    while c < tbl.col_count { svec_push(mut hdrs, "" + csv_get(tbl, 0, c)); c += 1 }
+    max_r := if limit > 0 and tbl.row_count - 1 > limit { limit + 1 } else { tbl.row_count }
+    mut db := db_new((max_r - 1) * 64 + 64)
+    db_push_byte(mut db, 91)
+    mut r := 1
+    while r < max_r {
+        if r > 1 { db_push_byte(mut db, 44) }
+        db_push_byte(mut db, 123)
+        c = 0
+        while c < tbl.col_count { jx_kv_str(mut db, svec_get(hdrs, c), csv_get(tbl, r, c)); c += 1 }
+        db_push_byte(mut db, 125)
+        r += 1
+    }
+    db_push_byte(mut db, 93)
+    svec_free(move hdrs)
+    csv_free(move tbl)
+    return (true, db_take_str(move db))
+}
+
+// Zero-Python Windows `winsqlite3.dll` SQLite query engine (read-only default via `PRAGMA query_only = ON`!)
+fn ff_sqlite_query_sc(db_path: str, sql: str, params_raw: str, write_ok: bool = false, limit: i64 = 500) -> (bool, str) {
+    if str_len(db_path) == 0 or str_len(sql) == 0 { return (false, "Missing 'path' or 'sql'") }
+    if not write_ok and not str_eq(db_path, ":memory:") and not fs_is_file(db_path) {
+        return (false, f"SQLite database not found: {db_path}")
+    }
+    db := sqlite_open(db_path) or return (false, f"Failed to open SQLite database: {db_path}")
+    if not write_ok { _ := sqlite_exec(db, "PRAGMA query_only = ON;") }
+    stmt := sqlite_prepare(db, sql) or SqliteStmt(handle = 0, api = db.api)
+    if stmt.handle == 0 {
+        emsg := sqlite_errmsg(db)
+        sqlite_close(db)
+        return (false, f"SQLite prepare error: {emsg}")
+    }
+    if str_len(params_raw) >= 2 and str_byte(params_raw, 0) == 91 {
+        mut pitems := jx_arr_items(params_raw)
+        mut pi := 0
+        while pi < svec_len(pitems) {
+            pv := svec_get(pitems, pi)
+            idx1 := pi + 1
+            if str_eq(pv, "null") { _ := sqlite_bind_null(stmt, idx1) }
+            else if str_len(pv) >= 2 and str_byte(pv, 0) == 34 { _ := sqlite_bind_text(stmt, idx1, jx_unquote(pv)) }
+            else if str_eq(pv, "true") { _ := sqlite_bind_i64(stmt, idx1, 1) }
+            else if str_eq(pv, "false") { _ := sqlite_bind_i64(stmt, idx1, 0) }
+            else {
+                mut is_int := str_len(pv) > 0
+                mut neg := false
+                mut k := 0
+                if is_int and str_byte(pv, 0) == 45 { neg = true; k = 1 }
+                mut iv := 0
+                if k >= str_len(pv) { is_int = false }
+                while is_int and k < str_len(pv) {
+                    ch := str_byte(pv, k)
+                    if ch >= 48 and ch <= 57 { iv = iv * 10 + (ch - 48) } else { is_int = false }
+                    k += 1
+                }
+                if is_int { _ := sqlite_bind_i64(stmt, idx1, if neg { 0 - iv } else { iv }) }
+                else { _ := sqlite_bind_text(stmt, idx1, pv) }
+            }
+            pi += 1
+        }
+        svec_free(move pitems)
+    }
+    ncols := sqlite_col_count(stmt)
+    if ncols > 0 {
+        mut cnames := svec_new(ncols + 2, 256)
+        mut ci := 0
+        while ci < ncols { svec_push(mut cnames, "" + sqlite_col_name(stmt, ci)); ci += 1 }
+        mut out := db_new(1024)
+        db_push_byte(mut out, 91)
+        mut rows := 0
+        mut ok_q := true
+        mut err_q := ""
+        while rows < limit {
+            rc := sqlite_step(stmt)
+            if rc == 100 {
+                if rows > 0 { db_push_byte(mut out, 44) }
+                db_push_byte(mut out, 123)
+                ci = 0
+                while ci < ncols {
+                    ct := sqlite_col_type(stmt, ci)
+                    cn := svec_get(cnames, ci)
+                    if ct == 1 { jx_kv_i64(mut out, cn, sqlite_col_i64(stmt, ci)) }
+                    else if ct == 2 { jx_kv_raw(mut out, cn, sqlite_col_text(stmt, ci)) }
+                    else if ct == 5 { jx_kv_raw(mut out, cn, "null") }
+                    else { jx_kv_str(mut out, cn, sqlite_col_text(stmt, ci)) }
+                    ci += 1
+                }
+                db_push_byte(mut out, 125)
+                rows += 1
+            } else if rc == 101 { break }
+            else { ok_q = false; err_q = sqlite_errmsg(db); break }
+        }
+        db_push_byte(mut out, 93)
+        svec_free(move cnames)
+        sqlite_finalize(stmt)
+        sqlite_close(db)
+        if not ok_q { db_free(move out); return (false, f"SQLite step error: {err_q}") }
+        return (true, db_take_str(move out))
+    }
+    rc := sqlite_step(stmt)
+    if rc != 101 and rc != 100 {
+        emsg := sqlite_errmsg(db)
+        sqlite_finalize(stmt)
+        sqlite_close(db)
+        return (false, f"SQLite exec error: {emsg}")
+    }
+    chg := sqlite_changes(db)
+    lrid := sqlite_last_insert_rowid(db)
+    sqlite_finalize(stmt)
+    sqlite_close(db)
+    mut rdb := db_new(64)
+    db_push_byte(mut rdb, 123)
+    jx_kv_i64(mut rdb, "changes", chg)
+    jx_kv_i64(mut rdb, "last_rowid", lrid)
+    db_push_byte(mut rdb, 125)
+    return (true, db_take_str(move rdb))
 }
