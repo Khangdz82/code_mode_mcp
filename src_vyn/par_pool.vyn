@@ -69,38 +69,6 @@ unsafe fn wf_scratch_grow_fbuf(sc: i64, keep_len: i64, need: i64) -> i64 {
     return np
 }
 
-// Release oversized scratch file buffer (>512KB) back to OS after large-file operations while keeping fast 0-alloc reuse for normal code files.
-unsafe fn wf_scratch_trim(sc: i64) {
-    if sc == 0 { return }
-    cur_p := ptr_read_i64(sc, 7)
-    cur_c := ptr_read_i64(sc, 8)
-    if cur_p != 0 and cur_c > 524288 {
-        mem_free_aligned(cur_p)
-        ptr_write_i64(sc, 7, 0)
-        ptr_write_i64(sc, 8, 0)
-    }
-}
-
-fn wf_scratch_trim_all(api: PxApi) {
-    unsafe {
-        if api.ff_fbuf_meta == 0 { return }
-        main_sc := ptr_read_i64(api.ff_fbuf_meta, 0)
-        if main_sc != 0 { wf_scratch_trim(main_sc) }
-        st := atomic_load_i64(api.ff_fbuf_meta, 3)
-        if st > 0 and atomic_cas_i64(st, 8, 0, 1) == 0 {
-            nw := ptr_read_i64(st, 7)
-            wargs := ptr_read_i64(st, 9)
-            mut wid := 1
-            while wid < nw {
-                wa := ptr_read_i64(wargs, wid)
-                if wa != 0 { wf_scratch_trim(ptr_read_i64(wa, 2)) }
-                wid += 1
-            }
-            atomic_store_rel_i64(st, 8, 0)
-        }
-    }
-}
-
 // Main-thread reusable scratch lazily stored in `api.ff_fbuf_meta[4]` (or fallback alloc).
 // Wait: let's store main-thread scratch right in `api.ff_fbuf_meta`:
 //   meta[0]=main_scratch_ptr, meta[3]=pool_ptr

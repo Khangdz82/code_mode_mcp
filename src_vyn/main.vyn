@@ -1,5 +1,4 @@
-// Code Mode v5.0.0 — 100% Pure Vyn Standalone AVX2 Single-Tool MCP Host (`src_vyn/main.vyn`).
-// Zero Python runtime, zero DLL, zero TCP loopback bridge, zero 1ms idle timer.
+// Code Mode Antigravity v3.3.0 — 100% Pure Vyn MCP Host, Bridge & Pre-warmed REPL Orchestrator (`src_vyn/main.vyn`).
 
 use std::ffi
 use std::os
@@ -7,112 +6,86 @@ use std::str
 use std::ds
 use std::fs
 use std::path
-use std::shutil
-use std::agent_toolkit
 use src_vyn::jsonx
 use src_vyn::proc
-use src_vyn::fast_fs
-use src_vyn::par_pool
 use src_vyn::hub
 use src_vyn::cli
 use src_vyn::native_exec
 
-fn _cm_find_vync(api: PxApi) -> str {
-    ov := px_env_get(api, "CODE_MODE_VYNC")
+fn _cm_find_python(api: PxApi) -> str {
+    ov := px_env_get(api, "CODE_MODE_PYTHON")
     if str_len(ov) > 0 and fs_is_file(ov) { return ov }
-    w := ff_which_sc(api, "vync")
-    if str_len(w) > 0 and fs_is_file(w) { return w }
-    def_p := "C:\\Users\\Admin\\Downloads\\Languague\\bin\\vync.exe"
-    if fs_is_file(def_p) { return def_p }
-    return ""
+
+    f_sp := ffi_sym(api.k32, "SearchPathW")
+    if f_sp != 0 {
+        w_out := ffi_alloc(8192)
+        w_py := px_to_wide_alloc(api, "python.exe")
+        n := ffi_call6(f_sp, 0, w_py, 0, 4095, w_out, 0) & 0xFFFFFFFF
+        ffi_free(w_py)
+        if n > 0 and n < 4095 {
+            res := px_from_wide(api, w_out, 8192)
+            ffi_free(w_out)
+            if str_len(res) > 0 { return res }
+        }
+        ffi_free(w_out)
+    }
+    return "python"
 }
 
-fn _cm_upstream_summary(hub: HbHub) -> str {
+@shield
+fn _cm_spawn_worker(api: PxApi, python_exe: str, worker_py: str, cwd: str, br: HbBridge) -> PxProc {
+    mut args := svec_new(4, 256)
+    svec_push(mut args, "-u")
+    svec_push(mut args, worker_py)
+    cmdline := px_build_cmdline(python_exe, args)
+    svec_free(move args)
+
+    mut ek := svec_new(6, 128)
+    mut ev := svec_new(6, 256)
+    svec_push(mut ek, "PYTHONUTF8"); svec_push(mut ev, "1")
+    svec_push(mut ek, "PYTHONDONTWRITEBYTECODE"); svec_push(mut ev, "1")
+    svec_push(mut ek, "CODE_MODE_BRIDGE_PORT"); svec_push(mut ev, f"{br.port}")
+    svec_push(mut ek, "CODE_MODE_BRIDGE_TOKEN"); svec_push(mut ev, br.token)
+
+    p := px_spawn_pipes(api, cmdline, cwd, ek, ev) or px_proc_empty()
+    svec_free(move ek)
+    svec_free(move ev)
+    return p
+}
+
+fn _cm_upstream_summary(hub: HbHub, dll_exists: bool) -> str {
     cnt := svec_len(hub.srv_names)
+    core_note := if dll_exists { "Vyn AVX2" } else { "Vyn" }
     if cnt == 0 {
-        return "[Pure Vyn AVX2; no upstreams]"
+        return f"[{core_note}; no upstreams]"
     }
     names := svec_join(hub.srv_names, ", ")
-    return f"[Pure Vyn AVX2; upstreams: {names}]"
+    return f"[{core_note}; upstreams(lazy+cached): {names}]"
 }
 
-fn _cm_fmt_elapsed(us: i64) -> str {
-    if us < 1000 { return f"{us}us" }
-    ms_i := us / 1000
-    ms_d := (us % 1000) / 100
-    return f"{ms_i}.{ms_d}ms"
-}
-
-fn _cm_ensure_sess_dir(api: PxApi, self_exe: str, base_dir: str, cur_dir: str) -> str {
-    if str_len(cur_dir) > 0 { return cur_dir }
-    tmp_env := px_env_get(api, "TEMP")
-    tmp_root := if str_len(tmp_env) > 0 and fs_is_dir(tmp_env) { tmp_env } else { base_dir }
-    sdir := path_join(tmp_root, f"cm_sess_{clock_ns()}")
-    sbin := path_join(sdir, "bin")
-    _ := shutil_mkdir_all(sbin)
-    _ := fs_write_text(path_join(sbin, "cm.cmd"), f"@echo off\r\n\"{self_exe}\" --cm %*\r\n")
-    px_env_set(api, "CM_DIR", sdir, true)
-    old_path := px_env_get(api, "PATH")
-    if str_len(old_path) > 0 {
-        px_env_set(api, "PATH", f"{sbin};{old_path}", true)
-    } else {
-        px_env_set(api, "PATH", sbin, true)
-    }
-    return sdir
-}
-
-fn _cm_text_result_metered(
-    api: PxApi,
-    self_exe: str,
-    base_dir: str,
-    mut sess_dir: str,
-    mut ostore: OutStore,
-    text: str,
-    is_error: bool,
-    max_chars: i64,
-    meter_on: bool,
-    req_no: i64,
-    el_us: i64,
-    prev_sess_chars: i64
-) -> (str, i64, str) {
-    mut capped := text
-    mut spill_id := ""
-    // O(1) UTF-8 invariant fast-path: utf8_codepoints(s) <= byte_len(s)
-    if max_chars > 0 and str_len(text) > max_chars and jx_utf8_len(text) > max_chars {
-        if str_len(sess_dir) == 0 {
-            sess_dir = _cm_ensure_sess_dir(api, self_exe, base_dir, sess_dir)
-            ostore.dir = sess_dir
-        }
-        (oid, fpath) := out_store_put_file(mut ostore, text)
-        spill_id = oid
-        capped = jx_truncate_utf8_with_ref(text, max_chars, oid, fpath)
-    }
-    out_chars := str_len(capped)
-    new_sess := prev_sess_chars + out_chars
-    mut final_body := capped
-    if meter_on {
-        tok_out := (out_chars + 3) / 4
-        tok_sess := (new_sess + 3) / 4
-        ms_s := _cm_fmt_elapsed(el_us)
-        mut body_trim := capped
-        blen := str_len(body_trim)
-        if blen > 0 and str_byte(body_trim, blen - 1) == 10 {
-            mut be := blen - 1
-            if be > 0 and str_byte(body_trim, be - 1) == 13 { be -= 1 }
-            body_trim = str_slice(body_trim, 0, be)
-        }
-        if str_len(spill_id) > 0 {
-            final_body = f"{body_trim}\n[cm #{req_no} | {ms_s} | +{tok_out} tok (sess {tok_sess}) | spill={spill_id}]"
-        } else {
-            final_body = f"{body_trim}\n[cm #{req_no} | {ms_s} | +{tok_out} tok (sess {tok_sess})]"
-        }
-    }
-    mut db := db_new(str_len(final_body) + (str_len(final_body) >> 3) + 128)
+fn _cm_text_result(text: str, is_error: bool, max_chars: i64 = 24000) -> str {
+    capped := jx_truncate_utf8(text, max_chars)
+    mut db := db_new(str_len(capped) * 2 + 128)
     db_push_str(mut db, "{\"content\":[{\"type\":\"text\",\"text\":\"")
-    jx_push_escaped(mut db, final_body)
+    jx_push_escaped(mut db, capped)
     db_push_str(mut db, "\"}],\"isError\":")
     db_push_str(mut db, if is_error { "true}" } else { "false}" })
-    return (db_take_str(move db), new_sess, sess_dir)
+    return db_take_str(move db)
+}
+
+// Zero-loss spillover text response: when `text` exceeds `max_chars`, saves 100% untruncated copy in `ostore` (`out_N`)!
+fn _cm_text_result_spill(mut ostore: OutStore, text: str, is_error: bool, max_chars: i64 = 24000) -> str {
+    mut capped := text
+    if max_chars > 0 and jx_utf8_len(text) > max_chars {
+        oid := out_store_put(mut ostore, text)
+        capped = jx_truncate_utf8_with_id(text, max_chars, oid)
+    }
+    mut db := db_new(str_len(capped) * 2 + 128)
+    db_push_str(mut db, "{\"content\":[{\"type\":\"text\",\"text\":\"")
+    jx_push_escaped(mut db, capped)
+    db_push_str(mut db, "\"}],\"isError\":")
+    db_push_str(mut db, if is_error { "true}" } else { "false}" })
+    return db_take_str(move db)
 }
 
 fn _cm_rpc_ok(raw_id: str, result_raw: str) -> str {
@@ -137,16 +110,62 @@ fn _cm_rpc_err(raw_id: str, code: i64, msg: str) -> str {
     return db_take_str(move db)
 }
 
-// Single unified Code Mode x Freehand tool (`exec`, ~115 tokens total!).
-fn _cm_tools_list_json(hub: HbHub) -> str {
-    summary := _cm_upstream_summary(hub)
-    desc := "Unified Code Mode x Freehand Pure Vyn runtime. Pass one: `ops` (48 native AVX2 ops + web/MCP), `sh` (shell + 25 in-process `cm` cmds), `vyn` (x64 Vyn), or `reset:true`. Shared `$CM_DIR`/MemStore; max_output<=1M + error-digest spillover. Call `{op:'help'}` or `cm help` for details. " + summary
+fn _cm_tools_list_json(hub: HbHub, dll_exists: bool) -> str {
+    summary := _cm_upstream_summary(hub, dll_exists)
+    ax_desc := "Zero-Python AVX2 multi-core batch (0ms; $prev/$0/$var, silent, for_each/$item, stop_on_error, if_ok/if_err/if_match, filter/pick/head_lines/tail_lines/count_only, read ranges, zero-loss read_out, max_output<=500k). Ops: read,read_many,read_symbol,trace_symbol,repo_map,read_out,head,tail,stat,create_file,write,edit,multi_edit,diff,mkdir,cp,mv,rm,glob,grep,find_symbols,ls,tree,sh,fetch,mcp_servers,mcp_search,mcp_stubs,mcp_describe,mcp_call,mcp_reload. " + summary
+    py_desc := "Persistent Python REPL (vars/imports/cwd; max_output<=500k + zero-loss out_N spillover) + 48 tools: read(ranges)/read_symbol/trace_symbol/repo_map/glob/grep/ls/tree/find_symbols/edit/diff/sh/fetch/pick/compact/snippets/sqlite_query/parallel/pmap/bg,mcp.*(stubs/parallel),tools_help."
+    rst_desc := "Reset Python state & bg jobs (keeps cwd & warm MCPs)."
 
-    mut db := db_new(1024)
-    db_push_str(mut db, "{\"tools\":[{\"name\":\"exec\",\"description\":\"")
-    jx_push_escaped(mut db, desc)
-    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ops\":{},\"sh\":{\"type\":\"string\"},\"vyn\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\"},\"max_output\":{\"type\":\"integer\"},\"stop_on_error\":{\"type\":\"boolean\"},\"reset\":{\"type\":\"boolean\"}}}}]}")
+    mut db := db_new(2048)
+    db_push_str(mut db, "{\"tools\":[{\"name\":\"ax_exec\",\"description\":\"")
+    jx_push_escaped(mut db, ax_desc)
+    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ops\":{\"description\":\"Op object or array: [{op,...}]\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\",\"default\":60},\"max_output\":{\"type\":\"integer\",\"default\":24000},\"stop_on_error\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"ops\"]}},{\"name\":\"py_exec\",\"description\":\"")
+    jx_push_escaped(mut db, py_desc)
+    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\",\"default\":60},\"max_output\":{\"type\":\"integer\",\"default\":24000}},\"required\":[\"code\"]}},{\"name\":\"py_reset\",\"description\":\"")
+    jx_push_escaped(mut db, rst_desc)
+    db_push_str(mut db, "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}")
     return db_take_str(move db)
+}
+
+fn _cm_format_worker_result(mut ostore: OutStore, resp_line: str, max_chars: i64 = 24000) -> str {
+    ok_exec := jx_obj_get_bool(resp_line, "ok", false)
+    stdout_s := jx_obj_get_str(resp_line, "stdout")
+    stderr_s := jx_obj_get_str(resp_line, "stderr")
+    has_val := jx_obj_get_bool(resp_line, "has_value", false)
+    val_s := jx_obj_get_str(resp_line, "value")
+    err_s := jx_obj_get_str(resp_line, "error")
+
+    mut parts := db_new(str_len(stdout_s) + str_len(stderr_s) + str_len(val_s) + 64)
+    if str_len(stdout_s) > 0 {
+        mut se := str_len(stdout_s)
+        while se > 0 {
+            ch := str_byte(stdout_s, se - 1)
+            if ch == 10 or ch == 13 or ch == 32 or ch == 9 { se -= 1 } else { break }
+        }
+        if se > 0 { db_push_str(mut parts, str_slice(stdout_s, 0, se)) }
+    }
+    if str_len(stderr_s) > 0 {
+        mut ee := str_len(stderr_s)
+        while ee > 0 {
+            ch := str_byte(stderr_s, ee - 1)
+            if ch == 10 or ch == 13 or ch == 32 or ch == 9 { ee -= 1 } else { break }
+        }
+        if parts.len > 0 { db_push_byte(mut parts, 10) }
+        db_push_str(mut parts, "[stderr]\n")
+        if ee > 0 { db_push_str(mut parts, str_slice(stderr_s, 0, ee)) }
+    }
+    if has_val {
+        if parts.len > 0 { db_push_byte(mut parts, 10) }
+        db_push_str(mut parts, "[value] ")
+        db_push_str(mut parts, val_s)
+    }
+    if parts.len == 0 {
+        db_push_str(mut parts, if str_len(err_s) > 0 { err_s } else { "(no output)" })
+    } else if str_len(err_s) > 0 {
+        db_push_byte(mut parts, 10)
+        db_push_str(mut parts, err_s)
+    }
+    return _cm_text_result_spill(mut ostore, db_take_str(move parts), not ok_exec, max_chars)
 }
 
 fn _cm_prewarm_mcp(mut hub: HbHub, selector: str) {
@@ -165,291 +184,16 @@ fn _cm_prewarm_mcp(mut hub: HbHub, selector: str) {
     }
 }
 
-// Direct 0-spawn in-process fast-path for all 24 `cm <subcmd> ...` calls (~0.2ms vs 32ms cmd.exe!).
-// Supports both double-quoted and single-quoted args; falls back to real shell on pipes/redirects/chaining/env-vars/newlines.
-fn _cm_try_fast_cm(api: PxApi, mut hub: HbHub, ostore: OutStore, mut bg: BgStore, mut mem: MemStore, cwd: str, cmd: str, to_s: i64) -> (bool, bool, str) {
-    n := str_len(cmd)
-    mut i := 0
-    while i < n and (str_byte(cmd, i) == 32 or str_byte(cmd, i) == 9) { i += 1 }
-    if i + 2 > n { return (false, true, "") }
-    if str_byte(cmd, i) != 99 or str_byte(cmd, i + 1) != 109 { return (false, true, "") }
-    if i + 2 < n and str_byte(cmd, i + 2) != 32 and str_byte(cmd, i + 2) != 9 { return (false, true, "") }
-
-    // Bail out to full shell if any shell metacharacter appears outside quotes
-    mut k := i + 2
-    mut qchar := 0
-    while k < n {
-        b := str_byte(cmd, k)
-        if b == 10 or b == 13 or b == 37 { return (false, true, "") } // \n, \r, %ENV%
-        if qchar == 0 {
-            if b == 34 or b == 39 { qchar = b; k += 1; continue }
-            if b == 124 or b == 62 or b == 60 or b == 38 or b == 59 or b == 94 or b == 96 or b == 36 {
-                return (false, true, "")
-            }
-        } else if b == qchar {
-            qchar = 0
-        }
-        k += 1
-    }
-    if qchar != 0 { return (false, true, "") }
-
-    // Parse argv cleanly (supporting `"..."` and `'...'` arguments)
-    mut argv := svec_new(8, 256)
-    mut p := i + 2
-    while p < n {
-        while p < n and (str_byte(cmd, p) == 32 or str_byte(cmd, p) == 9) { p += 1 }
-        if p >= n { break }
-        mut tok := db_new(64)
-        mut qc := 0
-        while p < n {
-            b := str_byte(cmd, p)
-            if qc == 0 {
-                if b == 34 or b == 39 { qc = b; p += 1; continue }
-                if b == 32 or b == 9 { break }
-            } else if b == qc {
-                qc = 0; p += 1; continue
-            }
-            db_push_byte(mut tok, b)
-            p += 1
-        }
-        svec_push(mut argv, db_take_str(move tok))
-    }
-
-    argc := svec_len(argv)
-    if argc >= 1 {
-        sub := svec_get(argv, 0)
-        if str_eq(sub, "help") {
-            top := if argc >= 2 { svec_get(argv, 1) } else { "" }
-            svec_free(move argv)
-            return (true, true, nx_help_text(top))
-        }
-        if str_eq(sub, "mem") {
-            mut ok_m := true
-            mut out_m := ""
-            if argc < 2 or str_eq(svec_get(argv, 1), "ls") or str_eq(svec_get(argv, 1), "list") {
-                out_m = mem_store_list(mem)
-            } else {
-                act := svec_get(argv, 1)
-                if str_eq(act, "get") {
-                    if argc < 3 { ok_m = false; out_m = "Usage: cm mem get <key>" }
-                    else { (o1, v1) := mem_store_get(mem, svec_get(argv, 2)); ok_m = o1; out_m = v1 }
-                } else if str_eq(act, "set") {
-                    if argc < 4 { ok_m = false; out_m = "Usage: cm mem set <key> <value...>" }
-                    else {
-                        mut vdb := db_new(128)
-                        mut vi := 3
-                        while vi < argc {
-                            if vi > 3 { db_push_byte(mut vdb, 32) }
-                            db_push_str(mut vdb, svec_get(argv, vi))
-                            vi += 1
-                        }
-                        (o2, v2) := mem_store_set(mut mem, svec_get(argv, 2), db_take_str(move vdb))
-                        ok_m = o2; out_m = v2
-                    }
-                } else if str_eq(act, "del") or str_eq(act, "rm") {
-                    dk := if argc >= 3 { svec_get(argv, 2) } else { "" }
-                    (o3, v3) := mem_store_del(mut mem, dk)
-                    ok_m = o3; out_m = v3
-                } else if str_eq(act, "clear") {
-                    (o4, v4) := mem_store_del(mut mem, "all")
-                    ok_m = o4; out_m = v4
-                } else {
-                    (o5, v5) := mem_store_get(mem, act)
-                    ok_m = o5; out_m = v5
-                }
-            }
-            svec_free(move argv)
-            return (true, ok_m, if str_len(out_m) > 0 { out_m } else { "(no output)" })
-        }
-        if str_eq(sub, "out") {
-            oid := if argc >= 2 { svec_get(argv, 1) } else { "list" }
-            pat := if argc >= 3 { svec_get(argv, 2) } else { "" }
-            mut qdb := db_new(192)
-            db_push_byte(mut qdb, 123)
-            jx_kv_str(mut qdb, "op", "read_out")
-            jx_kv_str(mut qdb, "id", oid)
-            if str_len(pat) > 0 { jx_kv_str(mut qdb, "pattern", pat) }
-            db_push_byte(mut qdb, 125)
-            svec_free(move argv)
-            nx_o := nx_exec(mut hub, ostore, mut bg, mut mem, cwd, db_take_str(move qdb), 128000, to_s, false)
-            return (true, nx_o.ok_all, if str_len(nx_o.text) > 0 { nx_o.text } else { "(no output)" })
-        }
-        if str_eq(sub, "mcp") {
-            if argc < 2 {
-                svec_free(move argv)
-                return (true, true, nx_help_text("mcp"))
-            }
-            mact := svec_get(argv, 1)
-            mut mdb := db_new(256)
-            db_push_byte(mut mdb, 123)
-            if str_eq(mact, "servers") {
-                jx_kv_str(mut mdb, "op", "mcp_servers")
-            } else if str_eq(mact, "search") {
-                jx_kv_str(mut mdb, "op", "mcp_search")
-                if argc >= 3 { jx_kv_str(mut mdb, "query", svec_get(argv, 2)) }
-            } else if str_eq(mact, "stubs") {
-                jx_kv_str(mut mdb, "op", "mcp_stubs")
-                if argc >= 3 { jx_kv_str(mut mdb, "server", svec_get(argv, 2)) }
-            } else if str_eq(mact, "describe") {
-                jx_kv_str(mut mdb, "op", "mcp_describe")
-                if argc >= 3 { jx_kv_str(mut mdb, "target", svec_get(argv, 2)) }
-            } else if str_eq(mact, "call") {
-                jx_kv_str(mut mdb, "op", "mcp_call")
-                if argc >= 3 { jx_kv_str(mut mdb, "target", svec_get(argv, 2)) }
-                if argc >= 4 { jx_kv_raw(mut mdb, "arguments", svec_get(argv, 3)) }
-            } else if str_eq(mact, "reload") {
-                jx_kv_str(mut mdb, "op", "mcp_reload")
-            } else {
-                svec_free(move argv)
-                db_free(move mdb)
-                return (true, false, f"Unknown `cm mcp` action '{mact}'. Use: servers|search|stubs|describe|call|reload")
-            }
-            db_push_byte(mut mdb, 125)
-            svec_free(move argv)
-            nx_m := nx_exec(mut hub, ostore, mut bg, mut mem, cwd, db_take_str(move mdb), 128000, to_s, false)
-            return (true, nx_m.ok_all, if str_len(nx_m.text) > 0 { nx_m.text } else { "(no output)" })
-        }
-    }
-
-    (ok_c, out_c) := cl_eval_cm_argv(api, cwd, argv)
-    svec_free(move argv)
-    return (true, ok_c, if str_len(out_c) > 0 { out_c } else { "(no output)" })
-}
-
-fn _cm_run_raw_sh(cmd: str, cwd: str, to_s: i64, check_rc: bool, sess_dir: str, req_no: i64) -> (bool, str) {
-
-    // Windows cmd.exe /c cannot execute raw multiline strings directly -> materialize UTF-8 `@echo off` .cmd script in `$CM_DIR`!
-    mut eff_cmd := cmd
-    mut tmp_script := ""
-    if str_find_byte(cmd, 10, 0) >= 0 or str_find_byte(cmd, 13, 0) >= 0 {
-        if str_len(sess_dir) > 0 {
-            tmp_script = path_join(sess_dir, f"sh_{req_no}.cmd")
-            mut sdb := db_new(str_len(cmd) + 64)
-            db_push_str(mut sdb, "@echo off\r\nchcp 65001 >nul\r\n")
-            mut j := 0
-            cn := str_len(cmd)
-            while j < cn {
-                b := str_byte(cmd, j)
-                if b == 13 {
-                    if j + 1 < cn and str_byte(cmd, j + 1) == 10 { j += 1 }
-                    db_push_str(mut sdb, "\r\n")
-                } else if b == 10 {
-                    db_push_str(mut sdb, "\r\n")
-                } else {
-                    db_push_byte(mut sdb, b)
-                }
-                j += 1
-            }
-            db_push_str(mut sdb, "\r\n")
-            if fs_write_text(tmp_script, db_take_str(move sdb)) {
-                eff_cmd = f"cmd.exe /d /c \"{tmp_script}\""
-            } else {
-                tmp_script = ""
-            }
-        }
-    }
-
-    sr := tk_sh(eff_cmd, cwd, to_s * 1000)
-    if str_len(tmp_script) > 0 { _ := shutil_rmtree(tmp_script) }
-    mut db := db_new(str_len(sr.stdout) + str_len(sr.stderr) + 64)
-    if sr.exit_code != 0 or sr.timed_out {
-        db_push_str(mut db, f"[rc={sr.exit_code}")
-        if sr.timed_out { db_push_str(mut db, " TIMEOUT") }
-        db_push_str(mut db, "]\n")
-    }
-    if str_len(sr.stdout) > 0 { db_push_str(mut db, sr.stdout) }
-    if str_len(sr.stderr) > 0 {
-        if db.len > 0 { db_push_str(mut db, "\n[stderr]\n") }
-        db_push_str(mut db, sr.stderr)
-    }
-    if db.len == 0 { db_push_str(mut db, "(no output)") }
-    ok_flag := if check_rc { sr.ok_flag } else { not sr.timed_out }
-    return (ok_flag, db_take_str(move db))
-}
-
-// Native x64 compiled Vyn script execution directly via CreateProcessW (0 cmd.exe spawn overhead!)
-fn _cm_run_vyn(api: PxApi, vync_exe: str, code: str, cwd: str, to_s: i64, sess_dir: str, req_no: i64) -> (bool, str) {
-    if str_len(vync_exe) == 0 {
-        return (false, "vync compiler not found. Set CODE_MODE_VYNC or add vync.exe to PATH.")
-    }
-    mut src := code
-    if str_find(code, "fn main", 0) < 0 {
-        mut sdb := db_new(str_len(code) + 160)
-        db_push_str(mut sdb, "use std::os\nuse std::str\nuse std::fs\n")
-        if str_find(code, "sha256", 0) >= 0 { db_push_str(mut sdb, "use std::crypto\n") }
-        if str_find(code, "csv_", 0) >= 0 { db_push_str(mut sdb, "use std::csv\n") }
-        if str_find(code, "sqlite_", 0) >= 0 { db_push_str(mut sdb, "use std::sqlite\n") }
-        db_push_str(mut sdb, "\nfn main() -> i32 {\n")
-        db_push_str(mut sdb, code)
-        db_push_str(mut sdb, "\nreturn 0\n}\n")
-        src = db_take_str(move sdb)
-    }
-    vpath := path_join(sess_dir, f"run_{req_no}.vyn")
-    if not fs_write_text(vpath, src) {
-        return (false, f"Failed writing temporary Vyn script: {vpath}")
-    }
-    cmd := f"\"{vync_exe}\" run \"{vpath}\""
-    mut ek := svec_new(2, 16)
-    mut ev := svec_new(2, 16)
-    mut pr := px_spawn_pipes(api, cmd, cwd, ek, ev, true) or px_proc_empty()
-    svec_free(move ek); svec_free(move ev)
-    if pr.h_proc == 0 {
-        db_free(move pr.read_buf)
-        _ := shutil_rmtree(vpath)
-        return (false, f"Failed to spawn vync: {vync_exe}")
-    }
-    t_end := clock_ns() + to_s * 1000000000
-    mut timed_out := false
-    mut spin := 0
-    while true {
-        pk := px_proc_pump_nb(api, mut pr)
-        if not px_proc_is_alive(api, mut pr) {
-            mut dr := 0
-            while dr < 32 {
-                if px_proc_pump_nb(api, mut pr) <= 0 { break }
-                dr += 1
-            }
-            break
-        }
-        if clock_ns() >= t_end { timed_out = true; break }
-        if pk > 0 { spin = 0 } else if spin < 400 { spin += 1 } else { sleep_ms(1) }
-    }
-    mut ec := 0
-    if not timed_out and api.f_exitcode != 0 and pr.h_proc != 0 {
-        unsafe {
-            ptr_write_i64(api.s_box1, 0, 0)
-            _ := ffi_call2(api.f_exitcode, pr.h_proc, api.s_box1)
-            ec = ptr_read_i64(api.s_box1, 0) & 0xFFFFFFFF
-        }
-    }
-    out_raw := "" + db_to_str(pr.read_buf)
-    px_proc_close(api, mut pr)
-    db_free(move pr.read_buf)
-    _ := shutil_rmtree(vpath)
-    mut db := db_new(str_len(out_raw) + 64)
-    if ec != 0 or timed_out {
-        db_push_str(mut db, f"[rc={ec}")
-        if timed_out { db_push_str(mut db, " TIMEOUT") }
-        db_push_str(mut db, "]\n")
-    }
-    if str_len(out_raw) > 0 { db_push_str(mut db, out_raw) }
-    if db.len == 0 { db_push_str(mut db, "(no output)") }
-    return (ec == 0 and not timed_out, db_take_str(move db))
-}
-
 @shield
 fn main() -> i32 {
     api := px_init()
     self_exe := px_self_exe(api)
     base_dir := px_dirname(self_exe)
+    worker_py := path_join(base_dir, "worker.py")
+    dll_exists := fs_is_file(path_join(path_join(base_dir, "core_vyn"), "code_mode_core.dll"))
 
-    // Ultra-fast native `cm` CLI subcommand mode (`code-mode.exe --cm <subcmd> ...`)
+    // CLI mode check (`--preview`, `--print-json`, `--write`, `--claude`, `--cursor`, `--windsurf`, `--all`, `--wrap-mcp`, `--unwrap-mcp`, `--help`)
     argc := args_count()
-    if argc >= 2 and str_eq(args_get(1), "--cm") {
-        return cl_run_cm_subcmd(api)
-    }
-
-    // Installer / wrapper CLI mode check
     mut is_cli := false
     mut ai := 1
     while ai < argc {
@@ -464,26 +208,26 @@ fn main() -> i32 {
         return cl_run_cli(api, self_exe, base_dir)
     }
 
-    // 100% Pure Vyn Standalone MCP stdio server: 0 Python, 0 DLL, 0 TCP bridge, 0 1ms idle timer!
-    mut sess_dir := ""
-    mut vync_exe := ""
+    // MCP stdio server mode (lazy Python worker: 0ms/0MB Python overhead for pure-Axon ax_exec sessions)
+    px_timer_1ms(true)
+    python_exe := _cm_find_python(api)
     mut last_cwd := sys_cwd()
-    mut hub := hb_new(api, self_exe, "")
+    mut hub := hb_new(api, self_exe, path_join(base_dir, "server.py"))
     hb_reload(mut hub)
-    mut bg := bg_store_new()
-    mut mem := mem_store_new()
+    mut br := hb_bridge_start(api) or HbBridge(ln = TcpListener(fd = -1, port = 0, api = NetApi(lib = 0, is_win = true, fn_socket = 0, fn_bind = 0, fn_listen = 0, fn_accept = 0, fn_connect = 0, fn_send = 0, fn_recv = 0, fn_sendto = 0, fn_recvfrom = 0, fn_setsockopt = 0, fn_close = 0, fn_gethostbyname = 0)), port = 0, token = "", client_fds = ibuf_new(2), rb_ptrs = ibuf_new(2), rb_lens = ibuf_new(2), rb_caps = ibuf_new(2))
+
+    mut worker := if str_eq(px_env_get(api, "CODE_MODE_PREWARM_PY"), "1") { _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br) } else { px_proc_empty() }
 
     prewarm_mcp := px_env_get(api, "CODE_MODE_PREWARM_MCP")
     if str_len(prewarm_mcp) > 0 {
         _cm_prewarm_mcp(mut hub, prewarm_mcp)
     }
 
-    meter_on := not str_eq(px_env_get(api, "CODE_MODE_NO_METER"), "1")
-    mut st_buf := db_new(4096)
-    mut line_buf := db_new(4096)
-    mut ostore := out_store_new_in(sess_dir)
-    mut req_count := 0
-    mut sess_chars := 0
+    mut st_buf := db_new(65536)
+    mut line_buf := db_new(65536)
+    mut w_line := db_new(65536)
+    mut ostore := out_store_new()
+    mut py_req_seq := 0
 
     while true {
         nread := px_stdin_read_line(api, mut st_buf, mut line_buf)
@@ -501,25 +245,25 @@ fn main() -> i32 {
         method := jx_obj_get_str(line, "method")
         if str_len(method) == 0 { continue }
         raw_id := jx_obj_get_raw(line, "id")
-        if str_len(raw_id) == 0 { continue }
+        if str_len(raw_id) == 0 { continue } // JSON-RPC notification
 
         params := jx_obj_get_raw(line, "params")
 
         if str_eq(method, "initialize") {
             req_proto := jx_obj_get_str(params, "protocolVersion")
             proto := if str_len(req_proto) > 0 { req_proto } else { "2025-06-18" }
-            instr := "Single tool `exec` (Code Mode x Freehand Pure Vyn): `ops` (48 native ops + web/MCP), `sh` (shell + 25 in-process `cm` cmds), `vyn` (x64 Vyn), `reset:true`. Shared `$CM_DIR`/MemStore; max_output<=1M + spill digest. " + _cm_upstream_summary(hub)
+            instr := "Minimize round-trips: mega-batch in `ax_exec` (0-Python AVX2 + for_each/if_ok/if_err/stop_on_error/trace_symbol) or `py_exec` (48 tools). " + _cm_upstream_summary(hub, dll_exists)
             mut rdb := db_new(1024)
             db_push_str(mut rdb, "{\"protocolVersion\":\"")
             jx_push_escaped(mut rdb, proto)
-            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"5.1.0-vyn\"},\"instructions\":\"")
+            db_push_str(mut rdb, "\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-mode-antigravity\",\"version\":\"3.3.0-vyn\"},\"instructions\":\"")
             jx_push_escaped(mut rdb, instr)
             db_push_str(mut rdb, "\"}")
             px_stdout_write_line(api, _cm_rpc_ok(raw_id, db_take_str(move rdb)))
         } else if str_eq(method, "ping") {
             px_stdout_write_line(api, _cm_rpc_ok(raw_id, "{}"))
         } else if str_eq(method, "tools/list") {
-            px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_tools_list_json(hub)))
+            px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_tools_list_json(hub, dll_exists)))
         } else if str_eq(method, "resources/list") or str_eq(method, "resources/templates/list") {
             px_stdout_write_line(api, _cm_rpc_ok(raw_id, "{\"resources\":[]}"))
         } else if str_eq(method, "prompts/list") {
@@ -529,112 +273,161 @@ fn main() -> i32 {
         } else if str_eq(method, "completion/complete") {
             px_stdout_write_line(api, _cm_rpc_ok(raw_id, "{\"completion\":{\"values\":[]}}"))
         } else if str_eq(method, "tools/call") {
-            t_req0 := clock_ns()
-            req_count += 1
             tname := jx_obj_get_str(params, "name")
             targs := jx_obj_get_raw(params, "arguments")
-
-            // Shared cwd / timeout / max_output resolution (default 128K, ceiling 1,000,000!)
-            req_cwd := jx_obj_get_str(targs, "cwd")
-            if str_len(req_cwd) > 0 and not fs_is_dir(req_cwd) {
-                el_us := (clock_ns() - t_req0) / 1000
-                (r_j, ns, sd_n) := _cm_text_result_metered(api, self_exe, base_dir, mut sess_dir, mut ostore, f"Directory does not exist: {req_cwd}", true, 128000, meter_on, req_count, el_us, sess_chars)
-                sess_chars = ns; sess_dir = sd_n
-                px_stdout_write_line(api, _cm_rpc_ok(raw_id, r_j))
-                continue
-            }
-            if str_len(req_cwd) > 0 { last_cwd = req_cwd }
-            if not fs_is_dir(last_cwd) { last_cwd = sys_cwd() }
-
-            mut to_s := jx_obj_get_i64(targs, "timeout", 60)
-            if to_s < 1 { to_s = 1 }
-            if to_s > 300 { to_s = 300 }
-            mut max_out := jx_obj_get_i64(targs, "max_output", 128000)
-            if max_out < 1000 { max_out = 1000 }
-            if max_out > 1000000 { max_out = 1000000 }
-            stop_err := jx_obj_get_bool(targs, "stop_on_error", false)
-
-            mut ok_res := true
-            mut txt_res := ""
-
-            if str_eq(tname, "exec") {
-                do_reset := jx_obj_get_bool(targs, "reset", false)
-                if do_reset {
-                    _ := bg_kill_str(api, mut bg, "all")
-                    mem_store_clear(mut mem)
+            if str_eq(tname, "ax_exec") {
+                req_cwd := jx_obj_get_str(targs, "cwd")
+                if str_len(req_cwd) > 0 and not fs_is_dir(req_cwd) {
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(f"Directory does not exist: {req_cwd}", true)))
+                    continue
                 }
-                sh_cmd := jx_obj_get_str(targs, "sh")
-                vyn_code := jx_obj_get_str(targs, "vyn")
+                if str_len(req_cwd) > 0 { last_cwd = req_cwd }
+                if not fs_is_dir(last_cwd) { last_cwd = sys_cwd() }
+                mut to_s := jx_obj_get_i64(targs, "timeout", 60)
+                if to_s < 1 { to_s = 1 }
+                if to_s > 150 { to_s = 150 }
+                mut max_out := jx_obj_get_i64(targs, "max_output", 24000)
+                if max_out < 1000 { max_out = 1000 }
+                if max_out > 500000 { max_out = 500000 }
                 ops_raw := jx_obj_get_raw(targs, "ops")
-                has_sh := str_len(sh_cmd) > 0
-                has_vyn := str_len(vyn_code) > 0
-                has_ops := str_len(ops_raw) > 0 and not str_eq(ops_raw, "null")
-                mut mode_cnt := 0
-                if has_sh { mode_cnt += 1 }
-                if has_vyn { mode_cnt += 1 }
-                if has_ops { mode_cnt += 1 }
+                stop_err := jx_obj_get_bool(targs, "stop_on_error", false)
+                nx := nx_exec(mut hub, ostore, last_cwd, ops_raw, max_out, to_s, stop_err)
+                px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result_spill(mut ostore, nx.text, not nx.ok_all, max_out)))
+            } else if str_eq(tname, "py_reset") {
+                px_proc_close(api, mut worker)
+                px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Python session reset.", false)))
+            } else if str_eq(tname, "py_exec") {
+                code := jx_obj_get_str(targs, "code")
+                if jx_skip_ws(code, 0) >= str_len(code) {
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Missing required parameter 'code'.", true)))
+                    continue
+                }
+                req_cwd := jx_obj_get_str(targs, "cwd")
+                if str_len(req_cwd) > 0 and not fs_is_dir(req_cwd) {
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(f"Directory does not exist: {req_cwd}", true)))
+                    continue
+                }
+                if str_len(req_cwd) > 0 { last_cwd = req_cwd }
+                if not fs_is_dir(last_cwd) { last_cwd = sys_cwd() }
 
-                if mode_cnt > 1 {
-                    ok_res = false; txt_res = "Specify only ONE mode per call ('ops', 'sh', or 'vyn')."
-                } else if has_ops {
-                    nx := nx_exec(mut hub, ostore, mut bg, mut mem, last_cwd, ops_raw, max_out, to_s, stop_err)
-                    ok_res = nx.ok_all; txt_res = nx.text
-                } else if has_sh {
-                    chk_rc := stop_err or jx_obj_get_bool(targs, "check", false)
-                    (fast_hit, ok_cm, out_cm) := _cm_try_fast_cm(api, mut hub, ostore, mut bg, mut mem, last_cwd, sh_cmd, to_s)
-                    if fast_hit {
-                        ok_res = if chk_rc { ok_cm } else { true }
-                        txt_res = out_cm
-                    } else {
-                        if str_len(sess_dir) == 0 {
-                            sess_dir = _cm_ensure_sess_dir(api, self_exe, base_dir, sess_dir)
-                            ostore.dir = sess_dir
+                mut to_s := jx_obj_get_i64(targs, "timeout", 60)
+                if to_s < 1 { to_s = 1 }
+                if to_s > 150 { to_s = 150 }
+                mut max_out := jx_obj_get_i64(targs, "max_output", 24000)
+                if max_out < 1000 { max_out = 1000 }
+                if max_out > 500000 { max_out = 500000 }
+
+                // Drain any unexpected stale output before sending a new request; respawn on desync or exit
+                mut need_spawn := not px_proc_is_alive(api, mut worker)
+                if not need_spawn {
+                    while true {
+                        dpk := px_proc_pump_nb(api, mut worker)
+                        if dpk <= 0 {
+                            if dpk == -1 { need_spawn = true }
+                            break
                         }
-                        (ok_sh, out_sh) := _cm_run_raw_sh(sh_cmd, last_cwd, to_s, chk_rc, sess_dir, req_count)
-                        ok_res = ok_sh; txt_res = out_sh
                     }
-                } else if has_vyn {
-                    if str_len(sess_dir) == 0 {
-                        sess_dir = _cm_ensure_sess_dir(api, self_exe, base_dir, sess_dir)
-                        ostore.dir = sess_dir
-                    }
-                    if str_len(vync_exe) == 0 { vync_exe = _cm_find_vync(api) }
-                    (ok_v, out_v) := _cm_run_vyn(api, vync_exe, vyn_code, last_cwd, to_s, sess_dir, req_count)
-                    ok_res = ok_v; txt_res = out_v
-                } else if do_reset {
-                    ok_res = true; txt_res = "Session reset (MemStore & bg jobs cleared; cwd & warm MCPs kept)."
-                } else {
-                    ok_res = false; txt_res = "Missing mode: pass 'ops', 'sh', 'vyn', or 'reset': true."
+                    if worker.read_buf.len > 0 { need_spawn = true }
                 }
-            } else if str_eq(tname, "ax_exec") {
-                // Hidden backward-compat alias (zero tokens in tools/list)
-                ops_raw := jx_obj_get_raw(targs, "ops")
-                nx := nx_exec(mut hub, ostore, mut bg, mut mem, last_cwd, ops_raw, max_out, to_s, stop_err)
-                ok_res = nx.ok_all; txt_res = nx.text
+                if need_spawn {
+                    px_proc_close(api, mut worker)
+                    db_free(move worker.read_buf)
+                    worker = _cm_spawn_worker(api, python_exe, worker_py, last_cwd, br)
+                }
+
+                py_req_seq += 1
+                req_id := py_req_seq
+                mut wreq := db_new(if str_len(code) > 32768 { 512 } else { str_len(code) * 2 + 128 })
+                db_push_byte(mut wreq, 123)
+                jx_kv_i64(mut wreq, "id", req_id)
+                mut spill_ok := false
+                if str_len(code) > 32768 {
+                    tmp_env := px_env_get(api, "TEMP")
+                    tmp_dir := if str_len(tmp_env) > 0 and fs_is_dir(tmp_env) { tmp_env } else { base_dir }
+                    tmp_path := path_join(tmp_dir, f"cm_py_{clock_ns()}_{req_id}.py")
+                    if fs_atomic_write(tmp_path, code) {
+                        jx_kv_str(mut wreq, "code_file", tmp_path)
+                        spill_ok = true
+                    }
+                }
+                if not spill_ok { jx_kv_str(mut wreq, "code", code) }
+                if str_len(req_cwd) > 0 { jx_kv_str(mut wreq, "cwd", req_cwd) }
+                db_push_byte(mut wreq, 125)
+                sent := px_proc_write_line(api, worker, db_take_str(move wreq))
+                if not sent {
+                    px_proc_close(api, mut worker)
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Failed to send code to the Python worker.", true)))
+                    continue
+                }
+
+                // Event-loop multiplex: adaptive spin + 1ms timer resolution + select()-backed MCP bridge
+                t_deadline := clock_ns() + to_s * 1000000000
+                mut got_line := false
+                mut timed_out := false
+                mut worker_died := false
+                mut spin := 0
+
+                while true {
+                    pk := px_proc_pump_nb(api, mut worker)
+                    while px_proc_pop_line(mut worker, mut w_line) {
+                        rid_got := jx_obj_get_i64(db_to_str(w_line), "id", -1)
+                        if rid_got == req_id {
+                            got_line = true
+                            break
+                        }
+                    }
+                    if got_line { break }
+                    if pk == -1 or not px_proc_is_alive(api, mut worker) {
+                        _ := px_proc_pump_nb(api, mut worker)
+                        while px_proc_pop_line(mut worker, mut w_line) {
+                            if jx_obj_get_i64(db_to_str(w_line), "id", -1) == req_id {
+                                got_line = true
+                                break
+                            }
+                        }
+                        if not got_line { worker_died = true }
+                        break
+                    }
+                    if clock_ns() >= t_deadline {
+                        timed_out = true
+                        break
+                    }
+                    if pk > 0 {
+                        spin = 0
+                    } else if spin < 2000 {
+                        if hb_bridge_step(mut hub, mut br, 0) > 0 { spin = 0 } else { spin += 1 }
+                    } else {
+                        if hb_bridge_step(mut hub, mut br, 1) > 0 { spin = 0 }
+                    }
+                }
+
+                if got_line {
+                    w_resp := db_to_str(w_line)
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_format_worker_result(mut ostore, w_resp, max_out)))
+                } else if timed_out {
+                    px_proc_close(api, mut worker)
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(f"Timed out after {to_s}s. Python worker was stopped; session state was lost.", true)))
+                } else if worker_died {
+                    px_proc_close(api, mut worker)
+                    px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result("Python worker exited unexpectedly.", true)))
+                }
             } else {
-                ok_res = false; txt_res = f"Unknown tool '{tname}'. Use 'exec'."
+                px_stdout_write_line(api, _cm_rpc_ok(raw_id, _cm_text_result(f"Unknown tool '{tname}'.", true)))
             }
-
-            el_us := (clock_ns() - t_req0) / 1000
-            (r_j, ns, sd_n) := _cm_text_result_metered(api, self_exe, base_dir, mut sess_dir, mut ostore, txt_res, not ok_res, max_out, meter_on, req_count, el_us, sess_chars)
-            sess_chars = ns; sess_dir = sd_n
-            px_stdout_write_line(api, _cm_rpc_ok(raw_id, r_j))
-
-            // Auto-release oversized scratch & IPC buffers right after large-file/large-payload calls!
-            wf_scratch_trim_all(api)
-            db_shrink_if_large(mut line_buf, 131072, 4096)
         } else {
             px_stdout_write_line(api, _cm_rpc_err(raw_id, -32601, f"Method not found: {method}"))
         }
     }
 
-    mem_store_free(move mem)
-    bg_store_free(api, move bg)
     out_store_free(move ostore)
+    db_free(move w_line)
     db_free(move line_buf)
     db_free(move st_buf)
+    px_proc_close(api, mut worker)
+    db_free(move worker.read_buf)
+    hb_bridge_stop(mut br)
     hb_close_all(mut hub)
     hb_free(move hub)
-    if str_len(sess_dir) > 0 { _ := shutil_rmtree(sess_dir) }
+    px_timer_1ms(false)
     return 0
 }

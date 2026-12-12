@@ -1,6 +1,6 @@
 [package]
 name = "code-mode-antigravity"
-version = "5.1.0"
+version = "3.3.0"
 edition = "2026"
 
 [compiler]

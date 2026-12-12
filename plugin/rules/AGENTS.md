@@ -1,8 +1,8 @@
-# Code Mode × Freehand v5.1 (`exec` — Pure Vyn)
+# Code Mode (`ax_exec` + `py_exec`) — Minimize Requests & Tokens
 
-One unified tool `exec` (`cwd`, `timeout<=300`, `max_output` 128k..1M, `stop_on_error`, `reset:true`), pass one mode:
-- `ops`: 48 native AVX2 ops (FS/AST/edit `dry_run`/SHA-256/SQLite/CSV/HTTP/`web_search`/bg/snippets/MemStore/`mcp_*`) with `silent`, `$prev`/`$var`/`$mem.k`, `for_each`, `if_ok`/`if_err`, `pick`/`filter`.
-- `sh`: Raw UTF-8 shell + 25 in-process 0-spawn `cm` commands (`cm grep|trace|sym|map|read|edit|search|sql|csv|mem|out|mcp|help`).
-- `vyn`: Native x64 Vyn script (`vync run`, `$CM_DIR` available).
-
-**Memory & spillover:** Use `mem_*`/`$mem.k`/`cm mem` or `$CM_DIR`. Oversized output spills intact to `$CM_DIR/out_N.txt` with exact error line numbers (`err@L...`); inspect via `read_out`/`cm out`. Call `{"op":"help"}` or `cm help <topic>` for full op reference.
+- **Mega-batch into 1 call** instead of sequential turns:
+  - **Explore in 1 call:** `repo_map` + `trace_symbol` (defs + callers in 1 op) + `read_symbol` / `read` (`ranges: ["10-40","200-230"]`).
+  - **Edit + verify in 1 call:** `edit`/`multi_edit` (`stop_on_error: true`, smart mismatch hints) + `sh` (`check: true`, `stop_on_error: true`) + diagnostic `if_err` handler.
+  - **Bulk ops in 1 call:** `for_each` (`$item`/`$idx`) over `$prev`/`$var` or JSON arrays; mark intermediate steps `"silent": true`.
+  - **MCP in 1-2 calls:** `mcp_search` already includes typed signatures (`srv/tool(args)`) — call `mcp_call` / `mcp.parallel` directly without extra `mcp_describe`.
+- Prefer `ax_exec` (0-Python AVX2, 32 ops, `if_ok`/`if_err`/`if_match`/`for_each`/`stop_on_error`, `pick`/`filter`, `read_out` for `out_N`, `max_output<=500k`); use `py_exec` (48 globals) for complex loops, AST, SQLite, or multi-step transforms; `py_reset` when done.

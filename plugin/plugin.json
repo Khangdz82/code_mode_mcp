@@ -1,5 +1,5 @@
 {
   "name": "code-mode",
-  "version": "5.1.0",
-  "description": "Code Mode x Freehand v5.1 (100% Pure Vyn Standalone AVX2): 1 tool `exec` (~155 tok schema), 48 native ops (incl. web_search), 25 in-process `cm` cmds (FS/search/MCP/SQLite/CSV/Mem/Out), native x64 `vyn`, unified MemStore + $CM_DIR, 128k..1M smart error-digest spillover, and resource meter."
+  "version": "3.3.0",
+  "description": "Code Mode for Antigravity: 1-request mega-batching 4-core AVX2 ax_exec (32 ops, for_each/if_ok/if_err/stop_on_error/trace_symbol, 500K OutStore), lazy-warm 48-tool Python REPL, and pipelined MCP orchestration."
 }
